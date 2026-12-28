@@ -41,6 +41,16 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
     var errorMessage by mutableStateOf<String?>(null)
         private set
 
+    var activeNotification by mutableStateOf<ToolNotification?>(null)
+        private set
+
+    var latestSystemNotification by mutableStateOf<ToolNotification?>(null)
+        private set
+
+    var isAudioStreaming by mutableStateOf(false)
+        private set
+
+    private var lastShownNotificationId = 0L
     private var pollJob: Job? = null
 
     init {
@@ -95,6 +105,7 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
                     when (val res = ApiClient.getAgentStatus(config.baseUrl, config.token)) {
                         is ApiResult.Success -> {
                             agentStatus = res.data
+                            handleIncomingNotifications(res.data.notifications)
                             isConnected = true
                             errorMessage = null
                         }
@@ -121,6 +132,7 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
             when (val res = ApiClient.getAgentStatus(config.baseUrl, config.token)) {
                 is ApiResult.Success -> {
                     agentStatus = res.data
+                    handleIncomingNotifications(res.data.notifications)
                     isConnected = true
                     errorMessage = null
                 }
@@ -239,8 +251,63 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    private fun handleIncomingNotifications(list: List<ToolNotification>) {
+        val newest = list.maxByOrNull { it.id } ?: return
+        if (newest.id > lastShownNotificationId) {
+            lastShownNotificationId = newest.id
+            activeNotification = newest
+            latestSystemNotification = newest
+        }
+    }
+
+    fun dismissNotification() {
+        val cur = activeNotification
+        activeNotification = null
+        if (cur != null && config.isConfigured) {
+            viewModelScope.launch {
+                ApiClient.ackNotifications(config.baseUrl, config.token, cur.id)
+            }
+        }
+    }
+
     fun clearMessage() {
         statusMessage = null
         errorMessage = null
+    }
+
+    fun toggleAudioStream() {
+        if (isAudioStreaming) {
+            AudioStreamPlayer.stop()
+            isAudioStreaming = false
+            statusMessage = "已停止电脑音频监听"
+            return
+        }
+        if (!config.isConfigured) {
+            errorMessage = "请先配置服务器连接"
+            return
+        }
+        isAudioStreaming = true
+        statusMessage = "正在连接电脑音频流..."
+        AudioStreamPlayer.start(
+            scope = viewModelScope,
+            baseUrl = config.baseUrl,
+            token = config.token,
+            onError = { msg ->
+                viewModelScope.launch {
+                    isAudioStreaming = false
+                    errorMessage = msg
+                }
+            },
+            onStopped = {
+                viewModelScope.launch {
+                    isAudioStreaming = false
+                }
+            },
+        )
+    }
+
+    override fun onCleared() {
+        AudioStreamPlayer.stop()
+        super.onCleared()
     }
 }

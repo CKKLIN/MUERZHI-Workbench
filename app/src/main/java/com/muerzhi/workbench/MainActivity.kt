@@ -1,8 +1,20 @@
 package com.muerzhi.workbench
 
+import android.Manifest
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -32,8 +44,20 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 
 class MainActivity : ComponentActivity() {
+    private val requestNotifPermission = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        createNotificationChannel()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                requestNotifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
         setContent {
             MaterialTheme(
                 colorScheme = lightColorScheme(
@@ -54,6 +78,18 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    private fun createNotificationChannel() {
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val channel = NotificationChannel(
+            "muerzhi_tool_tasks",
+            "工具箱任务通知",
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            description = "接收电脑端工具箱（如 FTP 发布台）的执行状态通知"
+        }
+        manager.createNotificationChannel(channel)
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -62,12 +98,19 @@ fun MuerzhiWorkbenchApp(vm: WorkbenchViewModel = viewModel()) {
     var selectedTab by remember { mutableIntStateOf(if (vm.config.isConfigured) 0 else 2) }
     val snackbarHostState = remember { SnackbarHostState() }
 
+    val context = androidx.compose.ui.platform.LocalContext.current
+
     LaunchedEffect(vm.statusMessage, vm.errorMessage) {
         val msg = vm.errorMessage ?: vm.statusMessage
         if (msg != null) {
             snackbarHostState.showSnackbar(msg)
             vm.clearMessage()
         }
+    }
+
+    LaunchedEffect(vm.latestSystemNotification?.id) {
+        val notif = vm.latestSystemNotification ?: return@LaunchedEffect
+        showSystemNotification(context, notif)
     }
 
     Scaffold(
@@ -150,6 +193,80 @@ fun MuerzhiWorkbenchApp(vm: WorkbenchViewModel = viewModel()) {
             }
         }
     }
+
+    vm.activeNotification?.let { notif ->
+        ToolNotificationDialog(
+            notification = notif,
+            onDismiss = { vm.dismissNotification() },
+        )
+    }
+}
+
+@Composable
+fun ToolNotificationDialog(notification: ToolNotification, onDismiss: () -> Unit) {
+    val (icon, tint, statusLabel) = when (notification.status) {
+        "success" -> Triple(Icons.Default.CheckCircle, Color(0xFF10B981), "执行成功")
+        "error" -> Triple(Icons.Default.ErrorOutline, Color(0xFFDC2626), "执行失败")
+        "warning" -> Triple(Icons.Default.WarningAmber, Color(0xFFD97706), "警告")
+        else -> Triple(Icons.Default.NotificationsActive, Color(0xFFD98A2B), "状态通知")
+    }
+    val timeText = remember(notification.timestampMs) {
+        if (notification.timestampMs > 0L) {
+            SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(notification.timestampMs))
+        } else ""
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = {
+            Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(36.dp))
+        },
+        title = {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(notification.title, fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    "${notification.tool} · $statusLabel" + if (timeText.isNotEmpty()) " · $timeText" else "",
+                    fontSize = 12.sp,
+                    color = Color(0xFF6B5A48),
+                )
+            }
+        },
+        text = {
+            if (notification.message.isNotBlank()) {
+                Text(
+                    notification.message,
+                    fontSize = 14.sp,
+                    lineHeight = 20.sp,
+                    color = Color(0xFF3A2816),
+                )
+            }
+        },
+        confirmButton = {
+            Button(onClick = onDismiss) {
+                Text("知道了")
+            }
+        },
+    )
+}
+
+private fun showSystemNotification(context: Context, notif: ToolNotification) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS)
+        != PackageManager.PERMISSION_GRANTED
+    ) {
+        return
+    }
+    val body = if (notif.message.isNotBlank()) "${notif.tool}：${notif.message}" else notif.tool
+    val builder = NotificationCompat.Builder(context, "muerzhi_tool_tasks")
+        .setSmallIcon(android.R.drawable.ic_dialog_info)
+        .setContentTitle(notif.title)
+        .setContentText(body)
+        .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+        .setPriority(NotificationCompat.PRIORITY_HIGH)
+        .setAutoCancel(true)
+    val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    manager.notify(notif.id.toInt(), builder.build())
 }
 
 @Composable
@@ -236,6 +353,36 @@ fun AgentApprovalScreen(vm: WorkbenchViewModel, onGoSettings: () -> Unit) {
                         Text("活跃会话：${status.sessionCount}", fontSize = 13.sp)
                         Text("待审批队列：${status.queueLength}", fontSize = 13.sp, color = Color(0xFFD98A2B))
                     }
+                }
+            }
+        }
+
+        item {
+            Card(colors = CardDefaults.cardColors(containerColor = Color.White)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        if (vm.isAudioStreaming) Icons.Default.VolumeUp else Icons.Default.Headphones,
+                        contentDescription = null,
+                        tint = if (vm.isAudioStreaming) Color(0xFFD98A2B) else Color(0xFF6B5A48),
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("电脑音频公网监听", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                        Text(
+                            if (vm.isAudioStreaming) "正在实时播放电脑声音 (24kHz ADPCM)" else "通过公网实时收听电脑系统音频",
+                            fontSize = 12.sp,
+                            color = Color(0xFF6B5A48),
+                        )
+                    }
+                    Switch(
+                        checked = vm.isAudioStreaming,
+                        onCheckedChange = { vm.toggleAudioStream() },
+                    )
                 }
             }
         }

@@ -137,6 +137,23 @@ object ApiClient {
                     )
                 }
 
+                val notifArr = data.optJSONArray("notifications") ?: JSONArray()
+                val notifications = buildList {
+                    for (i in 0 until notifArr.length()) {
+                        val n = notifArr.optJSONObject(i) ?: continue
+                        add(
+                            ToolNotification(
+                                id = n.optLong("id", 0L),
+                                tool = n.optString("tool", "工具箱"),
+                                title = n.optString("title", "任务通知"),
+                                message = n.optString("message", ""),
+                                status = n.optString("status", "info"),
+                                timestampMs = n.optLong("timestampMs", 0L),
+                            )
+                        )
+                    }
+                }
+
                 ApiResult.Success(
                     AgentStatus(
                         serverRunning = data.optBoolean("serverRunning", false),
@@ -146,9 +163,20 @@ object ApiClient {
                         claudeRunning = data.optBoolean("claudeRunning", false),
                         sessions = sessions,
                         currentCard = card,
+                        notifications = notifications,
                     )
                 )
             }
+            is ApiResult.Error -> res
+        }
+    }
+
+    suspend fun ackNotifications(baseUrl: String, token: String, upToId: Long? = null): ApiResult<Unit> {
+        val body = JSONObject().apply {
+            if (upToId != null) put("id", upToId)
+        }
+        return when (val res = request(baseUrl, token, "POST", "/api/mobile/notifications/ack", body)) {
+            is ApiResult.Success -> ApiResult.Success(Unit)
             is ApiResult.Error -> res
         }
     }

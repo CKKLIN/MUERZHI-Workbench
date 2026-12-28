@@ -26,6 +26,15 @@ data class AgentCard(
     val questionsText: String,
 )
 
+data class ToolNotification(
+    val id: Long,
+    val tool: String,
+    val title: String,
+    val message: String,
+    val status: String, // "success" | "error" | "warning" | "info"
+    val timestampMs: Long,
+)
+
 data class AgentStatus(
     val serverRunning: Boolean = false,
     val displayState: String = "idle",
@@ -34,6 +43,7 @@ data class AgentStatus(
     val claudeRunning: Boolean = false,
     val sessions: List<AgentSession> = emptyList(),
     val currentCard: AgentCard? = null,
+    val notifications: List<ToolNotification> = emptyList(),
 )
 
 data class TodoItem(
