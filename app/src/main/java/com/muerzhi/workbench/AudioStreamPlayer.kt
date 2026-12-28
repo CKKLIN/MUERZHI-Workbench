@@ -3,28 +3,17 @@ package com.muerzhi.workbench
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import java.io.BufferedInputStream
 import java.net.HttpURLConnection
 import java.net.URL
 
 object AudioStreamPlayer {
-    private const val SAMPLE_RATE = 24000
-    private const val BLOCK_BYTES = 260
-    private const val BLOCK_SAMPLES = 513
-
-    private val INDEX_TABLE = intArrayOf(-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8)
-    private val STEP_TABLE = intArrayOf(
-        7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
-        73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449,
-        494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272,
-        2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493,
-        10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767
-    )
+    private const val SAMPLE_RATE = 32000
+    private const val FRAME_BYTES = 1280 // 20ms @ 32kHz 16-bit mono
 
     private var job: Job? = null
 
@@ -46,6 +35,7 @@ object AudioStreamPlayer {
                     requestMethod = "GET"
                     connectTimeout = 8000
                     readTimeout = 15000
+                    useCaches = false
                     setRequestProperty("Authorization", "Bearer ${token.trim()}")
                 }
                 val code = conn.responseCode
@@ -58,7 +48,7 @@ object AudioStreamPlayer {
                     SAMPLE_RATE,
                     AudioFormat.CHANNEL_OUT_MONO,
                     AudioFormat.ENCODING_PCM_16BIT
-                ).coerceAtLeast(BLOCK_SAMPLES * 4)
+                ).coerceAtLeast(FRAME_BYTES * 2)
 
                 track = AudioTrack.Builder()
                     .setAudioAttributes(
@@ -76,24 +66,35 @@ object AudioStreamPlayer {
                     )
                     .setBufferSizeInBytes(minBuf)
                     .setTransferMode(AudioTrack.MODE_STREAM)
+                    .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
                     .build()
                 track.play()
 
-                val input = BufferedInputStream(conn.inputStream, 8192)
-                val block = ByteArray(BLOCK_BYTES)
-                val pcm = ShortArray(BLOCK_SAMPLES)
+                val input = conn.inputStream
+                val buf = ByteArray(FRAME_BYTES)
 
                 while (isActive) {
-                    var offset = 0
-                    while (offset < BLOCK_BYTES) {
-                        val read = input.read(block, offset, BLOCK_BYTES - offset)
-                        if (read <= 0) break
-                        offset += read
+                    // 若网络抖动导致内核缓冲积压超过 ~120ms，丢弃陈旧音频追赶最新进度
+                    val avail = runCatching { input.available() }.getOrDefault(0)
+                    if (avail > FRAME_BYTES * 6) {
+                        val toSkip = ((avail - FRAME_BYTES * 2) / 2) * 2
+                        if (toSkip > 0) {
+                            input.skip(toSkip.toLong())
+                        }
                     }
-                    if (offset < BLOCK_BYTES) break
 
-                    decodeImaBlock(block, pcm)
-                    track.write(pcm, 0, BLOCK_SAMPLES)
+                    // 确保按 2 字节（16-bit 采样）对齐读取，避免字节错位产生爆音
+                    var read = input.read(buf, 0, FRAME_BYTES)
+                    if (read < 0) break
+                    if (read == 0) continue
+                    if (read % 2 != 0) {
+                        val extra = input.read()
+                        if (extra < 0) break
+                        buf[read] = extra.toByte()
+                        read += 1
+                    }
+
+                    track.write(buf, 0, read)
                 }
             } catch (e: Exception) {
                 if (isActive) {
@@ -111,30 +112,5 @@ object AudioStreamPlayer {
     fun stop() {
         job?.cancel()
         job = null
-    }
-
-    private fun decodeImaBlock(block: ByteArray, out: ShortArray) {
-        val lo = block[0].toInt() and 0xFF
-        val hi = block[1].toInt()
-        var predictor = ((hi shl 8) or lo).toShort().toInt()
-        var idx = (block[2].toInt() and 0xFF).coerceIn(0, 88)
-
-        out[0] = predictor.toShort()
-        var outIdx = 1
-        for (byteIdx in 4 until BLOCK_BYTES) {
-            val b = block[byteIdx].toInt() and 0xFF
-            for (shift in intArrayOf(0, 4)) {
-                val code = (b ushr shift) and 0x0F
-                val step = STEP_TABLE[idx]
-                var diff = step shr 3
-                if ((code and 4) != 0) diff += step
-                if ((code and 2) != 0) diff += (step shr 1)
-                if ((code and 1) != 0) diff += (step shr 2)
-                predictor = if ((code and 8) != 0) predictor - diff else predictor + diff
-                predictor = predictor.coerceIn(-32768, 32767)
-                idx = (idx + INDEX_TABLE[code]).coerceIn(0, 88)
-                out[outIdx++] = predictor.toShort()
-            }
-        }
     }
 }

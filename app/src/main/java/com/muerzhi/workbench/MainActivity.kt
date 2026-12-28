@@ -374,7 +374,7 @@ fun AgentApprovalScreen(vm: WorkbenchViewModel, onGoSettings: () -> Unit) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text("电脑音频公网监听", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                         Text(
-                            if (vm.isAudioStreaming) "正在实时播放电脑声音 (24kHz ADPCM)" else "通过公网实时收听电脑系统音频",
+                            if (vm.isAudioStreaming) "正在实时播放电脑声音 (32kHz 高清)" else "通过公网实时收听电脑系统音频",
                             fontSize = 12.sp,
                             color = Color(0xFF6B5A48),
                         )
