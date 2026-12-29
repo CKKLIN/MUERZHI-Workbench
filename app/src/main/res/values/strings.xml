@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">MUERZHI 工作台</string>
+    <string name="accessibility_service_desc">允许 MUERZHI 电脑端在实时投屏时执行点击、滑动、返回与文字输入等远程控制操作</string>
 </resources>

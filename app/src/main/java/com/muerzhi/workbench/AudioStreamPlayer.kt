@@ -9,14 +9,73 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 
 object AudioStreamPlayer {
-    private const val SAMPLE_RATE = 32000
-    private const val FRAME_BYTES = 1280 // 20ms @ 32kHz 16-bit mono
+    private const val SAMPLE_RATE = 48000
+    private const val FRAME_SAMPLES = 480 // 10ms @ 48kHz
+    private const val PCM_FRAME_BYTES = FRAME_SAMPLES * 2 // 960 bytes
+    private const val ADPCM_PACKET_BYTES = 4 + (FRAME_SAMPLES - 1 + 1) / 2 // 244 bytes (4:1 压缩)
+
+    private const val PREBUFFER_FRAMES = 1 // 10ms 极速起播
+    private const val TRACK_BUFFER_FRAMES = 6 // 60ms AudioTrack 缓冲
+    private const val MAX_JITTER_BACKLOG_FRAMES = 7 // 积压超 70ms 立刻平滑追赶
+    private const val TARGET_CATCHUP_FRAMES = 2 // 追赶后保留 20ms 余量
+
+    private val IMA_INDEX_TABLE = intArrayOf(
+        -1, -1, -1, -1, 2, 4, 6, 8,
+        -1, -1, -1, -1, 2, 4, 6, 8,
+    )
+
+    private val IMA_STEP_TABLE = intArrayOf(
+        7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
+        73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449,
+        494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272,
+        2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493,
+        10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+    )
 
     private var job: Job? = null
+
+    private fun readPacket(input: InputStream, dst: ByteArray): Boolean {
+        var offset = 0
+        while (offset < ADPCM_PACKET_BYTES) {
+            val n = input.read(dst, offset, ADPCM_PACKET_BYTES - offset)
+            if (n < 0) return false
+            offset += n
+        }
+        return true
+    }
+
+    private fun decodeAdpcmPacket(packet: ByteArray, pcmOut: ByteArray) {
+        val s0 = ((packet[1].toInt() shl 8) or (packet[0].toInt() and 0xff)).toShort()
+        var predictor = s0.toInt()
+        var stepIndex = (packet[2].toInt() and 0xff).coerceIn(0, 88)
+
+        pcmOut[0] = packet[0]
+        pcmOut[1] = packet[1]
+
+        for (i in 1 until FRAME_SAMPLES) {
+            val nibbleIndex = i - 1
+            val rawByte = packet[4 + (nibbleIndex shr 1)].toInt() and 0xff
+            val code = if ((nibbleIndex and 1) == 0) rawByte and 0x0f else (rawByte ushr 4) and 0x0f
+
+            val step = IMA_STEP_TABLE[stepIndex]
+            var delta = step ushr 3
+            if ((code and 4) != 0) delta += step
+            if ((code and 2) != 0) delta += step ushr 1
+            if ((code and 1) != 0) delta += step ushr 2
+            if ((code and 8) != 0) predictor -= delta else predictor += delta
+            if (predictor > 32767) predictor = 32767
+            if (predictor < -32768) predictor = -32768
+
+            stepIndex = (stepIndex + IMA_INDEX_TABLE[code and 0x0f]).coerceIn(0, 88)
+            pcmOut[i * 2] = (predictor and 0xff).toByte()
+            pcmOut[i * 2 + 1] = ((predictor ushr 8) and 0xff).toByte()
+        }
+    }
 
     fun start(
         scope: CoroutineScope,
@@ -35,7 +94,7 @@ object AudioStreamPlayer {
                     SAMPLE_RATE,
                     AudioFormat.CHANNEL_OUT_MONO,
                     AudioFormat.ENCODING_PCM_16BIT,
-                ).coerceAtLeast(FRAME_BYTES * 2)
+                ).coerceAtLeast(PCM_FRAME_BYTES * TRACK_BUFFER_FRAMES)
 
                 track = AudioTrack.Builder()
                     .setAudioAttributes(
@@ -55,7 +114,6 @@ object AudioStreamPlayer {
                     .setTransferMode(AudioTrack.MODE_STREAM)
                     .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
                     .build()
-                track.play()
 
                 while (isActive) {
                     var conn: HttpURLConnection? = null
@@ -79,33 +137,48 @@ object AudioStreamPlayer {
 
                         backoffMs = 1500L
                         val input = conn.inputStream
-                        val buf = ByteArray(FRAME_BYTES)
+                        val packet = ByteArray(ADPCM_PACKET_BYTES)
+                        val pcm = ByteArray(PCM_FRAME_BYTES)
+
+                        // 预缓冲 1 帧（10ms）后立即开播
+                        val preDecoded = ArrayList<ByteArray>(PREBUFFER_FRAMES)
+                        while (isActive && preDecoded.size < PREBUFFER_FRAMES) {
+                            if (!readPacket(input, packet)) break
+                            val copy = ByteArray(PCM_FRAME_BYTES)
+                            decodeAdpcmPacket(packet, copy)
+                            preDecoded.add(copy)
+                        }
+                        if (preDecoded.size < PREBUFFER_FRAMES) {
+                            throw IllegalStateException("音频流未收到完整首帧")
+                        }
+
+                        track.flush()
+                        track.play()
+                        for (framePcm in preDecoded) {
+                            track.write(framePcm, 0, PCM_FRAME_BYTES, AudioTrack.WRITE_BLOCKING)
+                        }
 
                         while (isActive) {
-                            // 若网络抖动导致内核缓冲积压超过 ~120ms，丢弃陈旧音频追赶最新进度
+                            // 仅当积压超过 70ms 时按整包边界读取丢弃，保留 20ms 余量并保持包对齐
                             val avail = runCatching { input.available() }.getOrDefault(0)
-                            if (avail > FRAME_BYTES * 6) {
-                                val toSkip = ((avail - FRAME_BYTES * 2) / 2) * 2
-                                if (toSkip > 0) {
-                                    input.skip(toSkip.toLong())
+                            val backlogPackets = avail / ADPCM_PACKET_BYTES
+                            if (backlogPackets > MAX_JITTER_BACKLOG_FRAMES) {
+                                val dropPackets = backlogPackets - TARGET_CATCHUP_FRAMES
+                                var eof = false
+                                repeat(dropPackets) {
+                                    if (!eof && !readPacket(input, packet)) {
+                                        eof = true
+                                    }
                                 }
+                                if (eof) break
                             }
 
-                            // 确保按 2 字节（16-bit 采样）对齐读取，避免字节错位产生爆音
-                            var read = input.read(buf, 0, FRAME_BYTES)
-                            if (read < 0) break
-                            if (read == 0) continue
-                            if (read % 2 != 0) {
-                                val extra = input.read()
-                                if (extra < 0) break
-                                buf[read] = extra.toByte()
-                                read += 1
-                            }
-
-                            track.write(buf, 0, read)
+                            if (!readPacket(input, packet)) break
+                            decodeAdpcmPacket(packet, pcm)
+                            track.write(pcm, 0, PCM_FRAME_BYTES, AudioTrack.WRITE_BLOCKING)
                         }
                     } catch (_: Exception) {
-                        // 网络抖动或隧道断开时自动退避重连，保持音频共享不中断
+                        runCatching { track.pause() }
                     } finally {
                         runCatching { conn?.disconnect() }
                     }

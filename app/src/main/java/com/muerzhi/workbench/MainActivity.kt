@@ -1,19 +1,26 @@
 package com.muerzhi.workbench
 
 import android.Manifest
+import android.app.Activity
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import java.text.SimpleDateFormat
@@ -479,38 +486,6 @@ fun AgentApprovalScreen(vm: WorkbenchViewModel, onGoSettings: () -> Unit) {
                     onPermission = { vm.respondPermission(it) },
                     onQuestion = { action, sid, ans -> vm.respondQuestion(action, sid, ans) },
                 )
-            }
-        } else {
-            item {
-                Card(
-                    shape = RoundedCornerShape(16.dp),
-                    border = BorderStroke(1.dp, Color(0xFFEDE4D7)),
-                    colors = CardDefaults.cardColors(containerColor = Color.White),
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(28.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(52.dp)
-                                .clip(CircleShape)
-                                .background(Color(0xFFDCFCE7)),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                Icons.Default.TaskAlt,
-                                contentDescription = null,
-                                tint = Color(0xFF10B981),
-                                modifier = Modifier.size(28.dp),
-                            )
-                        }
-                        Spacer(Modifier.height(12.dp))
-                        Text("当前没有待审批的 AI 弹窗", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = Color(0xFF2E1E0F))
-                    }
-                }
             }
         }
 
@@ -1093,8 +1068,41 @@ fun TodoEditDialog(
 
 @Composable
 fun SettingsScreen(vm: WorkbenchViewModel) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     var baseUrl by remember(vm.config.baseUrl) { mutableStateOf(vm.config.baseUrl) }
     var token by remember(vm.config.token) { mutableStateOf(vm.config.token) }
+    var showServerConfig by remember { mutableStateOf(false) }
+    val isMirroring by ScreenMirrorState.isRunning.collectAsState()
+    val mirrorStatusText by ScreenMirrorState.statusText.collectAsState()
+    var accessibilityOn by remember { mutableStateOf(RemoteControlAccessibilityService.isRunning()) }
+
+    DisposableEffect(lifecycleOwner) {
+        val obs = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                accessibilityOn = RemoteControlAccessibilityService.isRunning()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(obs)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
+    }
+
+    val mirrorLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+            val svcIntent = Intent(context, ScreenMirrorService::class.java).apply {
+                action = ScreenMirrorService.ACTION_START
+                putExtra(ScreenMirrorService.EXTRA_RESULT_CODE, result.resultCode)
+                putExtra(ScreenMirrorService.EXTRA_RESULT_DATA, result.data)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(svcIntent)
+            } else {
+                context.startService(svcIntent)
+            }
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -1138,6 +1146,13 @@ fun SettingsScreen(vm: WorkbenchViewModel) {
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
+                    TextButton(onClick = { showServerConfig = !showServerConfig }) {
+                        Text(
+                            if (showServerConfig) "收起" else "修改",
+                            color = Color(0xFF047857),
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
                     TextButton(onClick = { vm.testConnection() }, enabled = !vm.isBusy) {
                         Text("重测", color = Color(0xFF047857), fontWeight = FontWeight.SemiBold)
                     }
@@ -1158,13 +1173,13 @@ fun SettingsScreen(vm: WorkbenchViewModel) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Box(
                     modifier = Modifier
-                        .size(40.dp)
-                        .clip(RoundedCornerShape(12.dp))
+                        .size(38.dp)
+                        .clip(RoundedCornerShape(10.dp))
                         .background(if (vm.isAudioStreaming) Color(0xFFFCE8C8) else Color(0xFFF5EFE6)),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -1175,15 +1190,13 @@ fun SettingsScreen(vm: WorkbenchViewModel) {
                     )
                 }
                 Spacer(Modifier.width(12.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("共享电脑音频", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = Color(0xFF2E1E0F))
-                    Spacer(Modifier.height(2.dp))
-                    Text(
-                        if (vm.isAudioStreaming) "正在实时播放电脑声音" else "通过公网实时收听电脑系统音频",
-                        fontSize = 12.sp,
-                        color = Color(0xFF7A6754),
-                    )
-                }
+                Text(
+                    "共享电脑音频",
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 15.sp,
+                    color = Color(0xFF2E1E0F),
+                    modifier = Modifier.weight(1f),
+                )
                 Switch(
                     checked = vm.isAudioStreaming,
                     onCheckedChange = { vm.toggleAudioStream() },
@@ -1193,36 +1206,147 @@ fun SettingsScreen(vm: WorkbenchViewModel) {
 
         Card(
             shape = RoundedCornerShape(16.dp),
-            border = BorderStroke(1.dp, Color(0xFFEDE4D7)),
-            colors = CardDefaults.cardColors(containerColor = Color.White),
+            border = BorderStroke(
+                1.dp,
+                if (isMirroring) Color(0xFFD48222) else Color(0xFFEDE4D7),
+            ),
+            colors = CardDefaults.cardColors(
+                containerColor = if (isMirroring) Color(0xFFFFFAF2) else Color.White,
+            ),
         ) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("服务器连接配置", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = Color(0xFF2E1E0F))
-                OutlinedTextField(
-                    value = baseUrl,
-                    onValueChange = { baseUrl = it },
-                    label = { Text("服务器地址") },
-                    placeholder = { Text("https://xxxx.trycloudflare.com") },
-                    singleLine = true,
-                    shape = RoundedCornerShape(12.dp),
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
                     modifier = Modifier.fillMaxWidth(),
-                )
-                OutlinedTextField(
-                    value = token,
-                    onValueChange = { token = it },
-                    label = { Text("Bearer Token 密钥") },
-                    placeholder = { Text("从电脑端设置窗口复制") },
-                    singleLine = true,
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Button(
-                    onClick = { vm.saveConfig(baseUrl, token) },
-                    enabled = !vm.isBusy,
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.fillMaxWidth().height(46.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(if (vm.isConnected) "更新配置并重新连接" else "保存并测试连接", fontWeight = FontWeight.SemiBold)
+                    Box(
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (isMirroring) Color(0xFFFCE8C8) else Color(0xFFF5EFE6)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            Icons.Default.ScreenShare,
+                            contentDescription = null,
+                            tint = if (isMirroring) Color(0xFFD48222) else Color(0xFF6B5A48),
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "手机实时投屏与反控",
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 15.sp,
+                            color = Color(0xFF2E1E0F),
+                        )
+                        if (isMirroring || mirrorStatusText != "未开启") {
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                mirrorStatusText,
+                                fontSize = 12.sp,
+                                color = if (isMirroring) Color(0xFFD48222) else Color(0xFFB45309),
+                            )
+                        }
+                    }
+                    Switch(
+                        checked = isMirroring,
+                        onCheckedChange = { checked ->
+                            if (checked) {
+                                if (!vm.config.isConfigured) {
+                                    vm.notifyError("请先配置电脑端服务器地址与 Token")
+                                } else {
+                                    val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                                    mirrorLauncher.launch(mpm.createScreenCaptureIntent())
+                                }
+                            } else {
+                                ScreenMirrorService.stop(context)
+                            }
+                        },
+                    )
+                }
+                HorizontalDivider(thickness = 0.8.dp, color = Color(0xFFF2EAE0))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(7.dp)
+                            .clip(CircleShape)
+                            .background(if (accessibilityOn) Color(0xFF10B981) else Color(0xFFD97706))
+                    )
+                    Spacer(Modifier.width(7.dp))
+                    Text(
+                        if (accessibilityOn) "无障碍反控：已开启" else "无障碍反控：未开启",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = if (accessibilityOn) Color(0xFF047857) else Color(0xFF92400E),
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (!accessibilityOn) {
+                        Surface(
+                            onClick = {
+                                context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                            },
+                            shape = RoundedCornerShape(8.dp),
+                            color = Color(0xFFFCE8C8),
+                        ) {
+                            Text(
+                                "去开启",
+                                fontSize = 11.5.sp,
+                                color = Color(0xFF9A5510),
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!vm.isConnected || showServerConfig) {
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(1.dp, Color(0xFFEDE4D7)),
+                colors = CardDefaults.cardColors(containerColor = Color.White),
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("服务器连接配置", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = Color(0xFF2E1E0F))
+                    OutlinedTextField(
+                        value = baseUrl,
+                        onValueChange = { baseUrl = it },
+                        label = { Text("服务器地址") },
+                        placeholder = { Text("https://xxxx.trycloudflare.com") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = token,
+                        onValueChange = { token = it },
+                        label = { Text("Bearer Token 密钥") },
+                        placeholder = { Text("从电脑端设置窗口复制") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Button(
+                        onClick = {
+                            vm.saveConfig(baseUrl, token)
+                            showServerConfig = false
+                        },
+                        enabled = !vm.isBusy,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth().height(46.dp),
+                    ) {
+                        Text(if (vm.isConnected) "更新配置并重新连接" else "保存并测试连接", fontWeight = FontWeight.SemiBold)
+                    }
                 }
             }
         }

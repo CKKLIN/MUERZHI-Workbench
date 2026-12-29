@@ -381,6 +381,10 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
         errorMessage = null
     }
 
+    fun notifyError(message: String) {
+        errorMessage = message
+    }
+
     fun checkForUpdates(manual: Boolean = false) {
         if (isCheckingUpdate) return
         viewModelScope.launch {

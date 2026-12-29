@@ -10,3 +10,5 @@
 .cxx/
 *.keystore
 *.jks
+hs_err_pid*.log
+replay_pid*.log
