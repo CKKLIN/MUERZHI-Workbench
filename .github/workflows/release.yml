@@ -68,6 +68,7 @@ jobs:
           USAGE_STATS_GITHUB_TOKEN: ${{ secrets.USAGE_STATS_GITHUB_TOKEN }}
           USAGE_STATS_GITEE_TOKEN: ${{ secrets.USAGE_STATS_GITEE_TOKEN }}
         run: |
+          chmod +x gradlew
           ./gradlew assembleRelease \
             -PversionName="${{ steps.version.outputs.version_name }}" \
             -PversionCode="${{ steps.version.outputs.version_code }}"

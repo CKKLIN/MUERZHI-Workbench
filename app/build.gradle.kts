@@ -44,9 +44,9 @@ android {
     signingConfigs {
         create("release") {
             storeFile = file("release.keystore")
-            storePassword = System.getenv("RELEASE_STORE_PASSWORD") ?: "muerzhi2026"
-            keyAlias = System.getenv("RELEASE_KEY_ALIAS") ?: "muerzhi"
-            keyPassword = System.getenv("RELEASE_KEY_PASSWORD") ?: "muerzhi2026"
+            storePassword = System.getenv("RELEASE_STORE_PASSWORD")?.takeIf { it.isNotBlank() } ?: "muerzhi2026"
+            keyAlias = System.getenv("RELEASE_KEY_ALIAS")?.takeIf { it.isNotBlank() } ?: "muerzhi"
+            keyPassword = System.getenv("RELEASE_KEY_PASSWORD")?.takeIf { it.isNotBlank() } ?: "muerzhi2026"
         }
     }
 
