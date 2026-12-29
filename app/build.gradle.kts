@@ -1,7 +1,25 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
+}
+
+val localProps = Properties().apply {
+    val f = rootProject.file("local.properties")
+    if (f.exists()) f.inputStream().use { load(it) }
+}
+
+fun resolveRawConfig(key: String, default: String = ""): String {
+    return (project.findProperty(key)?.toString()
+        ?: localProps.getProperty(key)
+        ?: System.getenv(key)
+        ?: default)
+}
+
+fun resolveConfig(key: String, default: String = ""): String {
+    return resolveRawConfig(key, default).replace("\\", "\\\\").replace("\"", "\\\"")
 }
 
 android {
@@ -12,16 +30,23 @@ android {
         applicationId = "com.muerzhi.workbench"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull() ?: 1
+        versionName = (project.findProperty("versionName") as String?) ?: "1.0.0"
+
+        buildConfigField("String", "USAGE_STATS_APP_ID", "\"muerzhi-workbench\"")
+        buildConfigField("String", "USAGE_STATS_BRANCH", "\"${resolveConfig("USAGE_STATS_BRANCH", "main")}\"")
+        buildConfigField("String", "USAGE_STATS_GITHUB_REPO", "\"${resolveConfig("USAGE_STATS_GITHUB_REPO", "CKKLIN/Application-Usage-Statistics")}\"")
+        buildConfigField("String", "USAGE_STATS_GITHUB_TOKEN", "\"${resolveConfig("USAGE_STATS_GITHUB_TOKEN", "")}\"")
+        buildConfigField("String", "USAGE_STATS_GITEE_REPO", "\"${resolveConfig("USAGE_STATS_GITEE_REPO", "ckklin/application-usage-statistics")}\"")
+        buildConfigField("String", "USAGE_STATS_GITEE_TOKEN", "\"${resolveConfig("USAGE_STATS_GITEE_TOKEN", "")}\"")
     }
 
     signingConfigs {
         create("release") {
             storeFile = file("release.keystore")
-            storePassword = "muerzhi2026"
-            keyAlias = "muerzhi"
-            keyPassword = "muerzhi2026"
+            storePassword = System.getenv("RELEASE_STORE_PASSWORD") ?: "muerzhi2026"
+            keyAlias = System.getenv("RELEASE_KEY_ALIAS") ?: "muerzhi"
+            keyPassword = System.getenv("RELEASE_KEY_PASSWORD") ?: "muerzhi2026"
         }
     }
 
@@ -48,6 +73,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     lint {

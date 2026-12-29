@@ -12,6 +12,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
+import org.json.JSONArray
+import java.io.File
+
 class WorkbenchViewModel(application: Application) : AndroidViewModel(application) {
     private val prefs = application.getSharedPreferences("muerzhi_workbench", Context.MODE_PRIVATE)
 
@@ -41,22 +44,110 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
     var errorMessage by mutableStateOf<String?>(null)
         private set
 
-    var activeNotification by mutableStateOf<ToolNotification?>(null)
+    var notifications by mutableStateOf<List<ToolNotification>>(emptyList())
         private set
 
-    var latestSystemNotification by mutableStateOf<ToolNotification?>(null)
+    var pendingSystemNotifications by mutableStateOf<List<ToolNotification>>(emptyList())
         private set
+
+    val unreadNotificationCount: Int
+        get() = notifications.count { !it.acked }
 
     var isAudioStreaming by mutableStateOf(false)
         private set
 
+    var availableUpdate by mutableStateOf<ReleaseInfo?>(null)
+        private set
+
+    var showUpdateDialog by mutableStateOf(false)
+        private set
+
+    var isCheckingUpdate by mutableStateOf(false)
+        private set
+
+    var isDownloadingUpdate by mutableStateOf(false)
+        private set
+
+    var downloadProgress by mutableStateOf(0f)
+        private set
+
+    var downloadStatusText by mutableStateOf<String?>(null)
+        private set
+
+    var downloadedApkFile by mutableStateOf<File?>(null)
+        private set
+
+    private var downloadJob: Job? = null
     private var lastShownNotificationId = 0L
-    private var pollJob: Job? = null
 
     init {
+        loadCachedNotifications()
+        observeStreamEvents()
         if (config.isConfigured) {
-            startPolling()
+            MobileStreamClient.start(getApplication())
+            refreshAgentNow()
             refreshTodos()
+            refreshNotifications()
+        }
+        checkForUpdates(manual = false)
+    }
+
+    private fun observeStreamEvents() {
+        viewModelScope.launch {
+            MobileEventBus.events.collect { ev ->
+                when (ev) {
+                    is MobileStreamEvent.Connected -> {
+                        isConnected = true
+                        errorMessage = null
+                        refreshAgentNow()
+                        refreshNotifications()
+                        refreshTodos()
+                    }
+                    is MobileStreamEvent.Disconnected -> {
+                        isConnected = false
+                    }
+                    is MobileStreamEvent.NotificationArrived -> {
+                        isConnected = true
+                        lastShownNotificationId = maxOf(lastShownNotificationId, ev.item.id)
+                        val merged = listOf(ev.item) + notifications.filterNot { it.id == ev.item.id }
+                        updateNotifications(merged)
+                    }
+                    is MobileStreamEvent.NotificationsUpdated -> {
+                        refreshNotifications()
+                    }
+                    is MobileStreamEvent.AgentUpdated -> {
+                        refreshAgentNow()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun loadCachedNotifications() {
+        val raw = prefs.getString("cached_notifications", null) ?: return
+        try {
+            val arr = JSONArray(raw)
+            val list = buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    add(ToolNotification.fromJson(obj))
+                }
+            }
+            if (list.isNotEmpty()) {
+                notifications = list
+                lastShownNotificationId = maxOf(lastShownNotificationId, list.maxOf { it.id })
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun updateNotifications(list: List<ToolNotification>) {
+        notifications = list
+        try {
+            val arr = JSONArray()
+            list.take(100).forEach { arr.put(it.toJson()) }
+            prefs.edit().putString("cached_notifications", arr.toString()).apply()
+        } catch (_: Exception) {
         }
     }
 
@@ -71,10 +162,12 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
         errorMessage = null
         if (config.isConfigured) {
             testConnection()
-            startPolling()
+            MobileStreamClient.restart(getApplication())
+            refreshAgentNow()
             refreshTodos()
+            refreshNotifications()
         } else {
-            stopPolling()
+            MobileStreamClient.stop()
             isConnected = false
         }
     }
@@ -97,34 +190,6 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun startPolling() {
-        pollJob?.cancel()
-        pollJob = viewModelScope.launch {
-            while (isActive) {
-                if (config.isConfigured) {
-                    when (val res = ApiClient.getAgentStatus(config.baseUrl, config.token)) {
-                        is ApiResult.Success -> {
-                            agentStatus = res.data
-                            handleIncomingNotifications(res.data.notifications)
-                            isConnected = true
-                            errorMessage = null
-                        }
-                        is ApiResult.Error -> {
-                            isConnected = false
-                            errorMessage = res.message
-                        }
-                    }
-                }
-                delay(2500L)
-            }
-        }
-    }
-
-    private fun stopPolling() {
-        pollJob?.cancel()
-        pollJob = null
-    }
-
     fun refreshAgentNow() {
         if (!config.isConfigured) return
         viewModelScope.launch {
@@ -135,6 +200,7 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
                     handleIncomingNotifications(res.data.notifications)
                     isConnected = true
                     errorMessage = null
+                    refreshNotifications()
                 }
                 is ApiResult.Error -> {
                     isConnected = false
@@ -252,20 +318,60 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private fun handleIncomingNotifications(list: List<ToolNotification>) {
-        val newest = list.maxByOrNull { it.id } ?: return
-        if (newest.id > lastShownNotificationId) {
-            lastShownNotificationId = newest.id
-            activeNotification = newest
-            latestSystemNotification = newest
+        val fresh = list.filter { it.id > lastShownNotificationId }.sortedBy { it.id }
+        if (fresh.isNotEmpty()) {
+            lastShownNotificationId = fresh.last().id
+            pendingSystemNotifications = pendingSystemNotifications + fresh
+            refreshNotifications()
         }
     }
 
-    fun dismissNotification() {
-        val cur = activeNotification
-        activeNotification = null
-        if (cur != null && config.isConfigured) {
-            viewModelScope.launch {
-                ApiClient.ackNotifications(config.baseUrl, config.token, cur.id)
+    fun consumeSystemNotifications() {
+        pendingSystemNotifications = emptyList()
+    }
+
+    fun refreshNotifications() {
+        if (!config.isConfigured) return
+        viewModelScope.launch {
+            when (val res = ApiClient.getNotifications(config.baseUrl, config.token)) {
+                is ApiResult.Success -> updateNotifications(res.data)
+                is ApiResult.Error -> { /* keep cached notifications */ }
+            }
+        }
+    }
+
+    fun markNotificationRead(id: Long) {
+        if (!config.isConfigured) return
+        viewModelScope.launch {
+            when (val res = ApiClient.ackNotifications(config.baseUrl, config.token, id = id, single = true)) {
+                is ApiResult.Success -> updateNotifications(res.data)
+                is ApiResult.Error -> errorMessage = res.message
+            }
+        }
+    }
+
+    fun markAllNotificationsRead() {
+        if (!config.isConfigured) return
+        viewModelScope.launch {
+            when (val res = ApiClient.ackNotifications(config.baseUrl, config.token)) {
+                is ApiResult.Success -> {
+                    updateNotifications(res.data)
+                    statusMessage = "已全部标为已读"
+                }
+                is ApiResult.Error -> errorMessage = res.message
+            }
+        }
+    }
+
+    fun clearNotifications(onlyAcked: Boolean = false) {
+        if (!config.isConfigured) return
+        viewModelScope.launch {
+            when (val res = ApiClient.clearNotifications(config.baseUrl, config.token, onlyAcked)) {
+                is ApiResult.Success -> {
+                    updateNotifications(res.data)
+                    statusMessage = if (onlyAcked) "已清空已读通知" else "已清空全部通知"
+                }
+                is ApiResult.Error -> errorMessage = res.message
             }
         }
     }
@@ -275,11 +381,136 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
         errorMessage = null
     }
 
+    fun checkForUpdates(manual: Boolean = false) {
+        if (isCheckingUpdate) return
+        viewModelScope.launch {
+            isCheckingUpdate = true
+            when (val res = AppUpdater.fetchLatestRelease()) {
+                is ApiResult.Success -> {
+                    val release = res.data
+                    if (AppUpdater.isNewerVersion(release.versionName, BuildConfig.VERSION_NAME)) {
+                        availableUpdate = release
+                        val ignored = prefs.getString("ignored_update_version", "") ?: ""
+                        if (manual || ignored != release.versionName) {
+                            showUpdateDialog = true
+                        }
+                    } else {
+                        availableUpdate = null
+                        if (manual) {
+                            statusMessage = "当前已是最新版本 (v${BuildConfig.VERSION_NAME})"
+                        }
+                    }
+                }
+                is ApiResult.Error -> {
+                    if (manual) {
+                        errorMessage = res.message
+                    }
+                }
+            }
+            isCheckingUpdate = false
+        }
+    }
+
+    fun openUpdateDialog() {
+        if (availableUpdate != null) {
+            showUpdateDialog = true
+        }
+    }
+
+    fun dismissUpdateDialog(ignoreVersion: Boolean = false) {
+        showUpdateDialog = false
+        if (ignoreVersion) {
+            availableUpdate?.versionName?.let { ver ->
+                prefs.edit().putString("ignored_update_version", ver).apply()
+            }
+        }
+    }
+
+    fun startUpdateDownload() {
+        if (isDownloadingUpdate) return
+        val existing = downloadedApkFile
+        if (existing != null && existing.exists()) {
+            installDownloadedApk()
+            return
+        }
+        val release = availableUpdate ?: return
+        val apkUrl = release.apkUrl
+        if (apkUrl.isNullOrBlank()) {
+            errorMessage = "该版本未附带 APK 安装包，请前往浏览器下载"
+            return
+        }
+        downloadJob = viewModelScope.launch {
+            isDownloadingUpdate = true
+            downloadProgress = 0f
+            downloadStatusText = "正在准备下载..."
+            when (
+                val res = AppUpdater.downloadApk(
+                    context = getApplication(),
+                    downloadUrl = apkUrl,
+                    versionName = release.versionName,
+                ) { progress, downloaded, total ->
+                    val dlMb = downloaded / (1024f * 1024f)
+                    val text = if (total > 0L) {
+                        val totalMb = total / (1024f * 1024f)
+                        String.format(java.util.Locale.US, "正在下载 %.1f / %.1f MB", dlMb, totalMb)
+                    } else {
+                        String.format(java.util.Locale.US, "正在下载 %.1f MB", dlMb)
+                    }
+                    viewModelScope.launch {
+                        downloadProgress = progress
+                        downloadStatusText = text
+                    }
+                }
+            ) {
+                is ApiResult.Success -> {
+                    downloadedApkFile = res.data
+                    isDownloadingUpdate = false
+                    downloadProgress = 1f
+                    downloadStatusText = "下载完成，准备安装"
+                    installDownloadedApk()
+                }
+                is ApiResult.Error -> {
+                    isDownloadingUpdate = false
+                    downloadStatusText = null
+                    errorMessage = res.message
+                }
+            }
+        }
+    }
+
+    fun cancelUpdateDownload() {
+        downloadJob?.cancel()
+        downloadJob = null
+        isDownloadingUpdate = false
+        downloadProgress = 0f
+        downloadStatusText = null
+    }
+
+    fun installDownloadedApk() {
+        val file = downloadedApkFile ?: return
+        if (!file.exists()) {
+            downloadedApkFile = null
+            errorMessage = "安装包文件不存在，请重新下载"
+            return
+        }
+        val ctx = getApplication<Application>()
+        if (!AppUpdater.canInstallPackages(ctx)) {
+            statusMessage = "请先授予「安装未知应用」权限，授权后再次点击安装"
+            AppUpdater.openInstallPermissionSettings(ctx)
+            return
+        }
+        runCatching {
+            AppUpdater.installApk(ctx, file)
+        }.onFailure {
+            errorMessage = "无法拉起系统安装器：${it.localizedMessage}"
+        }
+    }
+
     fun toggleAudioStream() {
         if (isAudioStreaming) {
             AudioStreamPlayer.stop()
             isAudioStreaming = false
-            statusMessage = "已停止电脑音频监听"
+            statusMessage = "已停止共享电脑音频"
             return
         }
         if (!config.isConfigured) {
@@ -287,7 +518,7 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
             return
         }
         isAudioStreaming = true
-        statusMessage = "正在连接电脑音频流..."
+        statusMessage = "正在连接共享电脑音频..."
         AudioStreamPlayer.start(
             scope = viewModelScope,
             baseUrl = config.baseUrl,

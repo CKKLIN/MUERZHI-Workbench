@@ -138,21 +138,7 @@ object ApiClient {
                 }
 
                 val notifArr = data.optJSONArray("notifications") ?: JSONArray()
-                val notifications = buildList {
-                    for (i in 0 until notifArr.length()) {
-                        val n = notifArr.optJSONObject(i) ?: continue
-                        add(
-                            ToolNotification(
-                                id = n.optLong("id", 0L),
-                                tool = n.optString("tool", "工具箱"),
-                                title = n.optString("title", "任务通知"),
-                                message = n.optString("message", ""),
-                                status = n.optString("status", "info"),
-                                timestampMs = n.optLong("timestampMs", 0L),
-                            )
-                        )
-                    }
-                }
+                val notifications = parseNotifications(notifArr)
 
                 ApiResult.Success(
                     AgentStatus(
@@ -171,12 +157,55 @@ object ApiClient {
         }
     }
 
-    suspend fun ackNotifications(baseUrl: String, token: String, upToId: Long? = null): ApiResult<Unit> {
+    private fun parseNotifications(arr: JSONArray): List<ToolNotification> = buildList {
+        for (i in 0 until arr.length()) {
+            val n = arr.optJSONObject(i) ?: continue
+            add(ToolNotification.fromJson(n))
+        }
+    }
+
+    suspend fun getNotifications(baseUrl: String, token: String): ApiResult<List<ToolNotification>> {
+        return when (val res = request(baseUrl, token, "GET", "/api/mobile/notifications")) {
+            is ApiResult.Success -> {
+                val arr = res.data.optJSONArray("items") ?: JSONArray()
+                ApiResult.Success(parseNotifications(arr))
+            }
+            is ApiResult.Error -> res
+        }
+    }
+
+    suspend fun ackNotifications(
+        baseUrl: String,
+        token: String,
+        id: Long? = null,
+        single: Boolean = false,
+    ): ApiResult<List<ToolNotification>> {
         val body = JSONObject().apply {
-            if (upToId != null) put("id", upToId)
+            if (id != null) put("id", id)
+            if (single) put("single", true)
         }
         return when (val res = request(baseUrl, token, "POST", "/api/mobile/notifications/ack", body)) {
-            is ApiResult.Success -> ApiResult.Success(Unit)
+            is ApiResult.Success -> {
+                val arr = res.data.optJSONArray("items") ?: JSONArray()
+                ApiResult.Success(parseNotifications(arr))
+            }
+            is ApiResult.Error -> res
+        }
+    }
+
+    suspend fun clearNotifications(
+        baseUrl: String,
+        token: String,
+        onlyAcked: Boolean = false,
+    ): ApiResult<List<ToolNotification>> {
+        val body = JSONObject().apply {
+            put("onlyAcked", onlyAcked)
+        }
+        return when (val res = request(baseUrl, token, "POST", "/api/mobile/notifications/clear", body)) {
+            is ApiResult.Success -> {
+                val arr = res.data.optJSONArray("items") ?: JSONArray()
+                ApiResult.Success(parseNotifications(arr))
+            }
             is ApiResult.Error -> res
         }
     }

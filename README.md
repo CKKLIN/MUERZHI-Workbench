@@ -28,6 +28,18 @@
 
 输出产物：`app/build/outputs/apk/release/MUERZHI 工作台-v1.0.0.apk`
 
+## 自动发版与客户端更新
+
+1. **GitHub Actions 自动发版**
+   - 配置文件：[`.github/workflows/release.yml`](.github/workflows/release.yml)
+   - 触发方式：推送 `v*` 标签（例如 `git tag v1.0.1 && git push origin v1.0.1`），或在 GitHub Actions 页面手动触发 `workflow_dispatch`。
+   - 需在 GitHub 仓库 **Settings → Secrets and variables → Actions** 中配置以下 Secrets：
+     - `RELEASE_KEYSTORE_BASE64`：`app/release.keystore` 的 Base64 编码内容（确保自动发布的 APK 与本地签名一致，可覆盖安装）。
+     - `RELEASE_STORE_PASSWORD` / `RELEASE_KEY_ALIAS` / `RELEASE_KEY_PASSWORD`（可选，不填则使用 `app/build.gradle.kts` 中的默认配置）。
+2. **App 内自动检查更新**
+   - App 启动时会自动检查最新版本（优先 GitHub Releases，失败时自动回退到 Gitee Releases），也可在「连接设置 → 应用版本与更新」中手动检查。
+   - 发现新版本后支持 App 内直接下载 APK 并拉起系统安装器完成升级。
+
 ## 双仓库同步推送说明
 
 本仓库已配置 `origin` 同时推送至 Gitee 与 GitHub，执行一次 `git push` 即可同步两个远端：

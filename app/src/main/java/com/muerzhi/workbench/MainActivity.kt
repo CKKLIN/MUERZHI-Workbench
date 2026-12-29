@@ -3,10 +3,14 @@ package com.muerzhi.workbench
 import android.Manifest
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -15,6 +19,7 @@ import androidx.core.content.ContextCompat
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -44,13 +49,17 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 
 class MainActivity : ComponentActivity() {
+    private var requestedTab by mutableIntStateOf(-1)
+
     private val requestNotifPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        createNotificationChannel()
+        requestedTab = intent?.getIntExtra("open_tab", -1) ?: -1
+        NotificationHelper.ensureChannels(this)
+        UsageStatsReporter.reportLaunchAsync(this)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
                 != PackageManager.PERMISSION_GRANTED
@@ -61,44 +70,69 @@ class MainActivity : ComponentActivity() {
         setContent {
             MaterialTheme(
                 colorScheme = lightColorScheme(
-                    primary = Color(0xFFD98A2B),
+                    primary = Color(0xFFD48222),
                     onPrimary = Color.White,
-                    primaryContainer = Color(0xFFFCE7C3),
-                    onPrimaryContainer = Color(0xFF4A3018),
+                    primaryContainer = Color(0xFFFCE8C8),
+                    onPrimaryContainer = Color(0xFF3E2610),
                     secondary = Color(0xFF604020),
                     onSecondary = Color.White,
-                    secondaryContainer = Color(0xFFF5DFC0),
-                    onSecondaryContainer = Color(0xFF4A3018),
-                    background = Color(0xFFFDF8F0),
+                    secondaryContainer = Color(0xFFF4E4CE),
+                    onSecondaryContainer = Color(0xFF3E2610),
+                    background = Color(0xFFFBF7F1),
                     surface = Color.White,
-                    onSurface = Color(0xFF3A2816),
+                    onSurface = Color(0xFF2E1E0F),
+                    surfaceVariant = Color(0xFFF5EFE6),
+                    onSurfaceVariant = Color(0xFF7A6754),
+                    outline = Color(0xFFE6D9C7),
                 )
             ) {
-                MuerzhiWorkbenchApp()
+                MuerzhiWorkbenchApp(
+                    requestedTab = requestedTab,
+                    onConsumeRequestedTab = { requestedTab = -1 },
+                )
             }
         }
     }
 
-    private fun createNotificationChannel() {
-        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val channel = NotificationChannel(
-            "muerzhi_tool_tasks",
-            "工具箱任务通知",
-            NotificationManager.IMPORTANCE_HIGH
-        ).apply {
-            description = "接收电脑端工具箱（如 FTP 发布台）的执行状态通知"
+    override fun onStart() {
+        super.onStart()
+        val prefs = getSharedPreferences("muerzhi_workbench", Context.MODE_PRIVATE)
+        val url = prefs.getString("base_url", "") ?: ""
+        val token = prefs.getString("token", "") ?: ""
+        if (url.isNotBlank() && token.isNotBlank()) {
+            MobileStreamClient.ensureConnected(this)
         }
-        manager.createNotificationChannel(channel)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val tab = intent.getIntExtra("open_tab", -1)
+        if (tab >= 0) {
+            requestedTab = tab
+        }
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun MuerzhiWorkbenchApp(vm: WorkbenchViewModel = viewModel()) {
-    var selectedTab by remember { mutableIntStateOf(if (vm.config.isConfigured) 0 else 2) }
+fun MuerzhiWorkbenchApp(
+    requestedTab: Int = -1,
+    onConsumeRequestedTab: () -> Unit = {},
+    vm: WorkbenchViewModel = viewModel(),
+) {
+    var selectedTab by remember { mutableIntStateOf(if (vm.config.isConfigured) 0 else 3) }
     val snackbarHostState = remember { SnackbarHostState() }
 
     val context = androidx.compose.ui.platform.LocalContext.current
+
+    LaunchedEffect(requestedTab) {
+        if (requestedTab in 0..3) {
+            selectedTab = requestedTab
+            if (requestedTab == 2) vm.refreshNotifications()
+            onConsumeRequestedTab()
+        }
+    }
 
     LaunchedEffect(vm.statusMessage, vm.errorMessage) {
         val msg = vm.errorMessage ?: vm.statusMessage
@@ -108,165 +142,186 @@ fun MuerzhiWorkbenchApp(vm: WorkbenchViewModel = viewModel()) {
         }
     }
 
-    LaunchedEffect(vm.latestSystemNotification?.id) {
-        val notif = vm.latestSystemNotification ?: return@LaunchedEffect
-        showSystemNotification(context, notif)
+    LaunchedEffect(vm.pendingSystemNotifications) {
+        val list = vm.pendingSystemNotifications
+        if (list.isNotEmpty()) {
+            list.forEach { notif ->
+                NotificationHelper.showSystemNotification(context, notif)
+            }
+            vm.consumeSystemNotifications()
+        }
     }
 
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
-            TopAppBar(
-                title = {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Image(
-                            painter = painterResource(id = R.drawable.app_logo),
-                            contentDescription = "MUERZHI 工作台",
-                            modifier = Modifier.size(28.dp),
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text("MUERZHI 工作台", fontWeight = FontWeight.Bold, fontSize = 18.sp, color = Color(0xFF4A3018))
-                        Spacer(Modifier.width(10.dp))
-                        ConnectionBadge(connected = vm.isConnected)
-                    }
-                },
-                actions = {
-                    IconButton(onClick = {
-                        when (selectedTab) {
-                            0 -> vm.refreshAgentNow()
-                            1 -> vm.refreshTodos()
-                            else -> vm.testConnection()
+            Column {
+                TopAppBar(
+                    title = {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(Color(0xFFFCE8C8)),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Image(
+                                    painter = painterResource(id = R.drawable.app_logo),
+                                    contentDescription = "MUERZHI 工作台",
+                                    modifier = Modifier.size(24.dp),
+                                )
+                            }
+                            Spacer(Modifier.width(10.dp))
+                            Column {
+                                Text(
+                                    "MUERZHI 工作台",
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 17.sp,
+                                    color = Color(0xFF2E1E0F),
+                                )
+                            }
+                            Spacer(Modifier.width(10.dp))
+                            ConnectionBadge(connected = vm.isConnected)
                         }
-                    }) {
-                        Icon(Icons.Default.Refresh, contentDescription = "刷新")
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.White),
-            )
+                    },
+                    actions = {
+                        FilledTonalIconButton(
+                            onClick = {
+                                when (selectedTab) {
+                                    0 -> vm.refreshAgentNow()
+                                    1 -> vm.refreshTodos()
+                                    2 -> vm.refreshNotifications()
+                                    else -> vm.testConnection()
+                                }
+                            },
+                            colors = IconButtonDefaults.filledTonalIconButtonColors(
+                                containerColor = Color(0xFFF7F0E6),
+                                contentColor = Color(0xFF5C4328),
+                            ),
+                            modifier = Modifier.padding(end = 6.dp).size(36.dp),
+                        ) {
+                            Icon(Icons.Default.Refresh, contentDescription = "刷新", modifier = Modifier.size(18.dp))
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.White),
+                )
+                HorizontalDivider(thickness = 0.5.dp, color = Color(0xFFEDE4D7))
+            }
         },
         bottomBar = {
-            NavigationBar(containerColor = Color.White) {
-                NavigationBarItem(
-                    selected = selectedTab == 0,
-                    onClick = { selectedTab = 0 },
-                    icon = {
-                        BadgedBox(
-                            badge = {
-                                if (vm.agentStatus.queueLength > 0) {
-                                    Badge { Text("${vm.agentStatus.queueLength}") }
+            Column {
+                HorizontalDivider(thickness = 0.5.dp, color = Color(0xFFEDE4D7))
+                NavigationBar(containerColor = Color.White, tonalElevation = 0.dp) {
+                    val navColors = NavigationBarItemDefaults.colors(
+                        selectedIconColor = Color(0xFF9A5510),
+                        selectedTextColor = Color(0xFF9A5510),
+                        indicatorColor = Color(0xFFFCE8C8),
+                        unselectedIconColor = Color(0xFF8C7A68),
+                        unselectedTextColor = Color(0xFF8C7A68),
+                    )
+                    NavigationBarItem(
+                        selected = selectedTab == 0,
+                        onClick = { selectedTab = 0 },
+                        colors = navColors,
+                        icon = {
+                            BadgedBox(
+                                badge = {
+                                    if (vm.agentStatus.queueLength > 0) {
+                                        Badge { Text("${vm.agentStatus.queueLength}") }
+                                    }
                                 }
+                            ) {
+                                Icon(Icons.Default.VerifiedUser, contentDescription = "AI 审批")
                             }
-                        ) {
-                            Icon(Icons.Default.VerifiedUser, contentDescription = "AI 审批")
-                        }
-                    },
-                    label = { Text("AI 审批") },
-                )
-                NavigationBarItem(
-                    selected = selectedTab == 1,
-                    onClick = {
-                        selectedTab = 1
-                        vm.refreshTodos()
-                    },
-                    icon = { Icon(Icons.Default.CheckCircle, contentDescription = "待办同步") },
-                    label = { Text("待办同步") },
-                )
-                NavigationBarItem(
-                    selected = selectedTab == 2,
-                    onClick = { selectedTab = 2 },
-                    icon = { Icon(Icons.Default.Settings, contentDescription = "连接设置") },
-                    label = { Text("连接设置") },
-                )
+                        },
+                        label = { Text("AI 审批", fontWeight = if (selectedTab == 0) FontWeight.SemiBold else FontWeight.Normal) },
+                    )
+                    NavigationBarItem(
+                        selected = selectedTab == 1,
+                        onClick = {
+                            selectedTab = 1
+                            vm.refreshTodos()
+                        },
+                        colors = navColors,
+                        icon = { Icon(Icons.Default.CheckCircle, contentDescription = "待办同步") },
+                        label = { Text("待办同步", fontWeight = if (selectedTab == 1) FontWeight.SemiBold else FontWeight.Normal) },
+                    )
+                    NavigationBarItem(
+                        selected = selectedTab == 2,
+                        onClick = {
+                            selectedTab = 2
+                            vm.refreshNotifications()
+                        },
+                        colors = navColors,
+                        icon = {
+                            BadgedBox(
+                                badge = {
+                                    if (vm.unreadNotificationCount > 0) {
+                                        Badge { Text("${vm.unreadNotificationCount}") }
+                                    }
+                                }
+                            ) {
+                                Icon(Icons.Default.Notifications, contentDescription = "通知管理")
+                            }
+                        },
+                        label = { Text("通知", fontWeight = if (selectedTab == 2) FontWeight.SemiBold else FontWeight.Normal) },
+                    )
+                    NavigationBarItem(
+                        selected = selectedTab == 3,
+                        onClick = { selectedTab = 3 },
+                        colors = navColors,
+                        icon = {
+                            BadgedBox(
+                                badge = {
+                                    if (vm.availableUpdate != null) {
+                                        Badge()
+                                    }
+                                }
+                            ) {
+                                Icon(Icons.Default.Settings, contentDescription = "连接设置")
+                            }
+                        },
+                        label = { Text("连接设置", fontWeight = if (selectedTab == 3) FontWeight.SemiBold else FontWeight.Normal) },
+                    )
+                }
             }
         }
     ) { padding ->
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color(0xFFFDF8F0))
+                .background(Color(0xFFFBF7F1))
                 .padding(padding)
         ) {
             when (selectedTab) {
-                0 -> AgentApprovalScreen(vm = vm, onGoSettings = { selectedTab = 2 })
-                1 -> TodoSyncScreen(vm = vm, onGoSettings = { selectedTab = 2 })
-                2 -> SettingsScreen(vm = vm)
+                0 -> AgentApprovalScreen(vm = vm, onGoSettings = { selectedTab = 3 })
+                1 -> TodoSyncScreen(vm = vm, onGoSettings = { selectedTab = 3 })
+                2 -> NotificationsScreen(vm = vm, onGoSettings = { selectedTab = 3 })
+                3 -> SettingsScreen(vm = vm)
             }
         }
     }
 
-    vm.activeNotification?.let { notif ->
-        ToolNotificationDialog(
-            notification = notif,
-            onDismiss = { vm.dismissNotification() },
+    val pendingUpdate = vm.availableUpdate
+    if (vm.showUpdateDialog && pendingUpdate != null) {
+        AppUpdateDialog(
+            release = pendingUpdate,
+            isDownloading = vm.isDownloadingUpdate,
+            progress = vm.downloadProgress,
+            statusText = vm.downloadStatusText,
+            isDownloaded = vm.downloadedApkFile?.exists() == true,
+            onUpdate = { vm.startUpdateDownload() },
+            onCancelDownload = { vm.cancelUpdateDownload() },
+            onOpenBrowser = {
+                val url = pendingUpdate.apkUrl ?: pendingUpdate.htmlUrl
+                runCatching {
+                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                }
+            },
+            onDismiss = { ignore -> vm.dismissUpdateDialog(ignoreVersion = ignore) },
         )
     }
-}
-
-@Composable
-fun ToolNotificationDialog(notification: ToolNotification, onDismiss: () -> Unit) {
-    val (icon, tint, statusLabel) = when (notification.status) {
-        "success" -> Triple(Icons.Default.CheckCircle, Color(0xFF10B981), "执行成功")
-        "error" -> Triple(Icons.Default.ErrorOutline, Color(0xFFDC2626), "执行失败")
-        "warning" -> Triple(Icons.Default.WarningAmber, Color(0xFFD97706), "警告")
-        else -> Triple(Icons.Default.NotificationsActive, Color(0xFFD98A2B), "状态通知")
-    }
-    val timeText = remember(notification.timestampMs) {
-        if (notification.timestampMs > 0L) {
-            SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(notification.timestampMs))
-        } else ""
-    }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        icon = {
-            Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(36.dp))
-        },
-        title = {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(notification.title, fontWeight = FontWeight.Bold, fontSize = 17.sp)
-                Spacer(Modifier.height(2.dp))
-                Text(
-                    "${notification.tool} · $statusLabel" + if (timeText.isNotEmpty()) " · $timeText" else "",
-                    fontSize = 12.sp,
-                    color = Color(0xFF6B5A48),
-                )
-            }
-        },
-        text = {
-            if (notification.message.isNotBlank()) {
-                Text(
-                    notification.message,
-                    fontSize = 14.sp,
-                    lineHeight = 20.sp,
-                    color = Color(0xFF3A2816),
-                )
-            }
-        },
-        confirmButton = {
-            Button(onClick = onDismiss) {
-                Text("知道了")
-            }
-        },
-    )
-}
-
-private fun showSystemNotification(context: Context, notif: ToolNotification) {
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS)
-        != PackageManager.PERMISSION_GRANTED
-    ) {
-        return
-    }
-    val body = if (notif.message.isNotBlank()) "${notif.tool}：${notif.message}" else notif.tool
-    val builder = NotificationCompat.Builder(context, "muerzhi_tool_tasks")
-        .setSmallIcon(android.R.drawable.ic_dialog_info)
-        .setContentTitle(notif.title)
-        .setContentText(body)
-        .setStyle(NotificationCompat.BigTextStyle().bigText(body))
-        .setPriority(NotificationCompat.PRIORITY_HIGH)
-        .setAutoCancel(true)
-    val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-    manager.notify(notif.id.toInt(), builder.build())
 }
 
 @Composable
@@ -298,19 +353,38 @@ fun NotConfiguredCard(onGoSettings: () -> Unit) {
         modifier = Modifier
             .fillMaxWidth()
             .padding(16.dp),
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, Color(0xFFEDE4D7)),
         colors = CardDefaults.cardColors(containerColor = Color.White),
     ) {
-        Column(modifier = Modifier.padding(20.dp)) {
-            Text("尚未配置公网服务器", fontWeight = FontWeight.Bold, fontSize = 16.sp)
-            Spacer(Modifier.height(6.dp))
+        Column(modifier = Modifier.padding(22.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color(0xFFFCE8C8)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(Icons.Default.CloudOff, contentDescription = null, tint = Color(0xFFD48222))
+                }
+                Spacer(Modifier.width(12.dp))
+                Text("尚未配置公网服务器", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = Color(0xFF2E1E0F))
+            }
+            Spacer(Modifier.height(10.dp))
             Text(
                 "请先前往「连接设置」填写通过 Cloudflare Tunnel 或 frp 映射出来的公网地址与 Bearer Token。",
-                color = Color(0xFF64748B),
+                color = Color(0xFF7A6754),
                 fontSize = 13.sp,
+                lineHeight = 19.sp,
             )
-            Spacer(Modifier.height(14.dp))
-            Button(onClick = onGoSettings) {
-                Text("前往配置")
+            Spacer(Modifier.height(16.dp))
+            Button(
+                onClick = onGoSettings,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth().height(44.dp),
+            ) {
+                Text("前往配置", fontWeight = FontWeight.SemiBold)
             }
         }
     }
@@ -332,7 +406,11 @@ fun AgentApprovalScreen(vm: WorkbenchViewModel, onGoSettings: () -> Unit) {
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item {
-            Card(colors = CardDefaults.cardColors(containerColor = Color.White)) {
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(1.dp, Color(0xFFEDE4D7)),
+                colors = CardDefaults.cardColors(containerColor = Color.White),
+            ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -341,48 +419,54 @@ fun AgentApprovalScreen(vm: WorkbenchViewModel, onGoSettings: () -> Unit) {
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column {
-                        Text("电脑 AI 状态", fontSize = 12.sp, color = Color(0xFF64748B))
+                        Text("电脑 AI 状态", fontSize = 12.sp, color = Color(0xFF7A6754))
                         Spacer(Modifier.height(4.dp))
-                        Text(
-                            text = stateLabel(status.displayState),
-                            fontSize = 18.sp,
-                            fontWeight = FontWeight.Bold,
-                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            val stateDotColor = when (status.displayState) {
+                                "thinking", "working" -> Color(0xFFD48222)
+                                "error" -> Color(0xFFDC2626)
+                                "notification" -> Color(0xFFEF4444)
+                                "done" -> Color(0xFF10B981)
+                                else -> Color(0xFF94A3B8)
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .size(9.dp)
+                                    .clip(CircleShape)
+                                    .background(stateDotColor)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = stateLabel(status.displayState),
+                                fontSize = 20.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFF2E1E0F),
+                            )
+                        }
                     }
-                    Column(horizontalAlignment = Alignment.End) {
-                        Text("活跃会话：${status.sessionCount}", fontSize = 13.sp)
-                        Text("待审批队列：${status.queueLength}", fontSize = 13.sp, color = Color(0xFFD98A2B))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Color(0xFFF7F0E6))
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Text("会话 ${status.sessionCount}", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = Color(0xFF5C4328))
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (status.queueLength > 0) Color(0xFFFEF3C7) else Color(0xFFF3F4F6))
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                "待审 ${status.queueLength}",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (status.queueLength > 0) Color(0xFFB45309) else Color(0xFF64748B),
+                            )
+                        }
                     }
-                }
-            }
-        }
-
-        item {
-            Card(colors = CardDefaults.cardColors(containerColor = Color.White)) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Icon(
-                        if (vm.isAudioStreaming) Icons.Default.VolumeUp else Icons.Default.Headphones,
-                        contentDescription = null,
-                        tint = if (vm.isAudioStreaming) Color(0xFFD98A2B) else Color(0xFF6B5A48),
-                    )
-                    Spacer(Modifier.width(12.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("电脑音频公网监听", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                        Text(
-                            if (vm.isAudioStreaming) "正在实时播放电脑声音 (32kHz 高清)" else "通过公网实时收听电脑系统音频",
-                            fontSize = 12.sp,
-                            color = Color(0xFF6B5A48),
-                        )
-                    }
-                    Switch(
-                        checked = vm.isAudioStreaming,
-                        onCheckedChange = { vm.toggleAudioStream() },
-                    )
                 }
             }
         }
@@ -398,26 +482,33 @@ fun AgentApprovalScreen(vm: WorkbenchViewModel, onGoSettings: () -> Unit) {
             }
         } else {
             item {
-                Card(colors = CardDefaults.cardColors(containerColor = Color.White)) {
+                Card(
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, Color(0xFFEDE4D7)),
+                    colors = CardDefaults.cardColors(containerColor = Color.White),
+                ) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(24.dp),
+                            .padding(28.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
-                        Icon(
-                            Icons.Default.TaskAlt,
-                            contentDescription = null,
-                            tint = Color(0xFF10B981),
-                            modifier = Modifier.size(40.dp),
-                        )
-                        Spacer(Modifier.height(8.dp))
-                        Text("当前没有待审批的 AI 弹窗", fontWeight = FontWeight.Medium)
-                        Text(
-                            "每 2.5 秒自动轮询一次，电脑端触发审批时会立即显示在这里",
-                            fontSize = 12.sp,
-                            color = Color(0xFF64748B),
-                        )
+                        Box(
+                            modifier = Modifier
+                                .size(52.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xFFDCFCE7)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                Icons.Default.TaskAlt,
+                                contentDescription = null,
+                                tint = Color(0xFF10B981),
+                                modifier = Modifier.size(28.dp),
+                            )
+                        }
+                        Spacer(Modifier.height(12.dp))
+                        Text("当前没有待审批的 AI 弹窗", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = Color(0xFF2E1E0F))
                     }
                 }
             }
@@ -426,15 +517,19 @@ fun AgentApprovalScreen(vm: WorkbenchViewModel, onGoSettings: () -> Unit) {
         if (status.sessions.isNotEmpty()) {
             item {
                 Text(
-                    "活跃会话",
+                    "活跃会话 (${status.sessions.size})",
                     fontWeight = FontWeight.SemiBold,
-                    fontSize = 14.sp,
-                    color = Color(0xFF475569),
-                    modifier = Modifier.padding(top = 4.dp),
+                    fontSize = 13.sp,
+                    color = Color(0xFF7A6754),
+                    modifier = Modifier.padding(top = 4.dp, start = 2.dp),
                 )
             }
             items(status.sessions, key = { it.sessionId }) { session ->
-                Card(colors = CardDefaults.cardColors(containerColor = Color.White)) {
+                Card(
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, Color(0xFFEDE4D7)),
+                    colors = CardDefaults.cardColors(containerColor = Color.White),
+                ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -443,11 +538,19 @@ fun AgentApprovalScreen(vm: WorkbenchViewModel, onGoSettings: () -> Unit) {
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(session.title, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(session.sessionId.take(16), fontSize = 11.sp, color = Color(0xFF94A3B8))
+                            Text(session.title, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, color = Color(0xFF2E1E0F))
+                            Spacer(Modifier.height(2.dp))
+                            Text(session.sessionId.take(16), fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = Color(0xFF94A3B8))
                         }
                         Spacer(Modifier.width(8.dp))
-                        AssistChip(onClick = {}, label = { Text(stateLabel(session.state), fontSize = 12.sp) })
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(Color(0xFFF7F0E6))
+                                .padding(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Text(stateLabel(session.state), fontSize = 12.sp, fontWeight = FontWeight.Medium, color = Color(0xFF5C4328))
+                        }
                     }
                 }
             }
@@ -1003,7 +1106,8 @@ fun SettingsScreen(vm: WorkbenchViewModel) {
         if (vm.isConnected) {
             Card(
                 colors = CardDefaults.cardColors(containerColor = Color(0xFFECFDF5)),
-                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, Color(0xFFA7F3D0)),
+                shape = RoundedCornerShape(16.dp),
             ) {
                 Row(
                     modifier = Modifier
@@ -1041,15 +1145,66 @@ fun SettingsScreen(vm: WorkbenchViewModel) {
             }
         }
 
-        Card(colors = CardDefaults.cardColors(containerColor = Color.White)) {
+        Card(
+            shape = RoundedCornerShape(16.dp),
+            border = BorderStroke(
+                1.dp,
+                if (vm.isAudioStreaming) Color(0xFFD48222) else Color(0xFFEDE4D7),
+            ),
+            colors = CardDefaults.cardColors(
+                containerColor = if (vm.isAudioStreaming) Color(0xFFFFFAF2) else Color.White,
+            ),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(if (vm.isAudioStreaming) Color(0xFFFCE8C8) else Color(0xFFF5EFE6)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        if (vm.isAudioStreaming) Icons.Default.VolumeUp else Icons.Default.Headphones,
+                        contentDescription = null,
+                        tint = if (vm.isAudioStreaming) Color(0xFFD48222) else Color(0xFF6B5A48),
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("共享电脑音频", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = Color(0xFF2E1E0F))
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        if (vm.isAudioStreaming) "正在实时播放电脑声音" else "通过公网实时收听电脑系统音频",
+                        fontSize = 12.sp,
+                        color = Color(0xFF7A6754),
+                    )
+                }
+                Switch(
+                    checked = vm.isAudioStreaming,
+                    onCheckedChange = { vm.toggleAudioStream() },
+                )
+            }
+        }
+
+        Card(
+            shape = RoundedCornerShape(16.dp),
+            border = BorderStroke(1.dp, Color(0xFFEDE4D7)),
+            colors = CardDefaults.cardColors(containerColor = Color.White),
+        ) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("服务器连接配置", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                Text("服务器连接配置", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = Color(0xFF2E1E0F))
                 OutlinedTextField(
                     value = baseUrl,
                     onValueChange = { baseUrl = it },
                     label = { Text("服务器地址") },
                     placeholder = { Text("https://xxxx.trycloudflare.com") },
                     singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth(),
                 )
                 OutlinedTextField(
@@ -1058,27 +1213,601 @@ fun SettingsScreen(vm: WorkbenchViewModel) {
                     label = { Text("Bearer Token 密钥") },
                     placeholder = { Text("从电脑端设置窗口复制") },
                     singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Button(
                     onClick = { vm.saveConfig(baseUrl, token) },
                     enabled = !vm.isBusy,
-                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth().height(46.dp),
                 ) {
-                    Text(if (vm.isConnected) "更新配置并重新连接" else "保存并测试连接")
+                    Text(if (vm.isConnected) "更新配置并重新连接" else "保存并测试连接", fontWeight = FontWeight.SemiBold)
                 }
             }
         }
 
-        Card(colors = CardDefaults.cardColors(containerColor = Color.White)) {
+        Card(
+            shape = RoundedCornerShape(16.dp),
+            border = BorderStroke(1.dp, Color(0xFFEDE4D7)),
+            colors = CardDefaults.cardColors(containerColor = Color.White),
+        ) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("获取连接参数", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                Text("获取连接参数", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = Color(0xFF2E1E0F))
                 Text(
                     "打开电脑端「MUERZHI 万能 AI 悬浮球 → 设置 → 远程工作台服务器」，开启服务器后直接复制「公网服务器地址」和「Bearer Token」填入上方即可。",
                     fontSize = 13.sp,
                     lineHeight = 19.sp,
-                    color = Color(0xFF6B5A48),
+                    color = Color(0xFF7A6754),
                 )
+            }
+        }
+
+        val latest = vm.availableUpdate
+        Card(
+            shape = RoundedCornerShape(16.dp),
+            border = BorderStroke(
+                1.dp,
+                if (latest != null) Color(0xFFD48222) else Color(0xFFEDE4D7),
+            ),
+            colors = CardDefaults.cardColors(
+                containerColor = if (latest != null) Color(0xFFFFFAF2) else Color.White,
+            ),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(if (latest != null) Color(0xFFFCE8C8) else Color(0xFFF5EFE6)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        Icons.Default.SystemUpdate,
+                        contentDescription = null,
+                        tint = if (latest != null) Color(0xFFD48222) else Color(0xFF6B5A48),
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("应用版本与更新", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = Color(0xFF2E1E0F))
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        if (latest != null) {
+                            "当前 v${BuildConfig.VERSION_NAME} · 发现新版本 v${latest.versionName}"
+                        } else {
+                            "当前版本 v${BuildConfig.VERSION_NAME}"
+                        },
+                        fontSize = 12.sp,
+                        color = if (latest != null) Color(0xFFB45309) else Color(0xFF7A6754),
+                    )
+                }
+                if (latest != null) {
+                    Button(
+                        onClick = { vm.openUpdateDialog() },
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    ) {
+                        Text("立即更新", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                } else {
+                    OutlinedButton(
+                        onClick = { vm.checkForUpdates(manual = true) },
+                        enabled = !vm.isCheckingUpdate,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, Color(0xFFE6D9C7)),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    ) {
+                        if (vm.isCheckingUpdate) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 2.dp,
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text("检查中", fontSize = 13.sp)
+                        } else {
+                            Text("检查更新", fontSize = 13.sp, color = Color(0xFF5C4328))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun AppUpdateDialog(
+    release: ReleaseInfo,
+    isDownloading: Boolean,
+    progress: Float,
+    statusText: String?,
+    isDownloaded: Boolean,
+    onUpdate: () -> Unit,
+    onCancelDownload: () -> Unit,
+    onOpenBrowser: () -> Unit,
+    onDismiss: (ignoreVersion: Boolean) -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = { if (!isDownloading) onDismiss(false) },
+        containerColor = Color.White,
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    Icons.Default.SystemUpdate,
+                    contentDescription = null,
+                    tint = Color(0xFFD48222),
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    "发现新版本 v${release.versionName}",
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 18.sp,
+                    color = Color(0xFF2E1E0F),
+                )
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    "当前版本 v${BuildConfig.VERSION_NAME} → 最新版本 v${release.versionName}（${release.source}）",
+                    fontSize = 12.sp,
+                    color = Color(0xFF7A6754),
+                )
+                if (release.releaseNotes.isNotBlank()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 200.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color(0xFFFBF7F1))
+                            .padding(10.dp)
+                            .verticalScroll(rememberScrollState()),
+                    ) {
+                        Text(
+                            release.releaseNotes,
+                            fontSize = 13.sp,
+                            lineHeight = 19.sp,
+                            color = Color(0xFF3E2610),
+                        )
+                    }
+                }
+                if (isDownloading) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (progress >= 0f) {
+                            LinearProgressIndicator(
+                                progress = { progress },
+                                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(4.dp)),
+                            )
+                        } else {
+                            LinearProgressIndicator(
+                                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(4.dp)),
+                            )
+                        }
+                        if (!statusText.isNullOrBlank()) {
+                            Text(statusText, fontSize = 12.sp, color = Color(0xFF7A6754))
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            if (isDownloading) {
+                TextButton(onClick = onCancelDownload) {
+                    Text("取消下载", color = Color(0xFFB91C1C))
+                }
+            } else if (isDownloaded) {
+                Button(onClick = onUpdate) {
+                    Text("立即安装", fontWeight = FontWeight.SemiBold)
+                }
+            } else if (!release.apkUrl.isNullOrBlank()) {
+                Button(onClick = onUpdate) {
+                    Text("立即更新", fontWeight = FontWeight.SemiBold)
+                }
+            } else {
+                Button(onClick = onOpenBrowser) {
+                    Text("前往下载", fontWeight = FontWeight.SemiBold)
+                }
+            }
+        },
+        dismissButton = {
+            if (!isDownloading) {
+                Row {
+                    TextButton(onClick = onOpenBrowser) {
+                        Text("浏览器打开", color = Color(0xFF7A6754))
+                    }
+                    TextButton(onClick = { onDismiss(true) }) {
+                        Text("暂不更新", color = Color(0xFF7A6754))
+                    }
+                }
+            }
+        },
+    )
+}
+
+@Composable
+fun NotificationsScreen(vm: WorkbenchViewModel, onGoSettings: () -> Unit) {
+    if (!vm.config.isConfigured) {
+        NotConfiguredCard(onGoSettings)
+        return
+    }
+
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val hasNotifPermission = remember(context) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
+                PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+    }
+
+    var filter by remember { mutableStateOf("all") } // "all" | "unread" | "error"
+    val filtered = remember(vm.notifications, filter) {
+        when (filter) {
+            "unread" -> vm.notifications.filter { !it.acked }
+            "error" -> vm.notifications.filter { it.status == "error" }
+            else -> vm.notifications
+        }
+    }
+
+    Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+        if (!hasNotifPermission) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = Color(0xFFFFF7ED)),
+                modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
+            ) {
+                Row(
+                    modifier = Modifier.padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        Icons.Default.NotificationsOff,
+                        contentDescription = null,
+                        tint = Color(0xFFD97706),
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "未开启系统通知权限",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            color = Color(0xFF9A3412),
+                        )
+                        Text(
+                            "开启后，新通知将在手机通知栏实时弹窗提醒",
+                            fontSize = 12.sp,
+                            color = Color(0xFF7C2D12),
+                        )
+                    }
+                    TextButton(onClick = {
+                        val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                            putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        context.startActivity(intent)
+                    }) {
+                        Text("去开启")
+                    }
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                FilterChip(
+                    selected = filter == "all",
+                    onClick = { filter = "all" },
+                    label = { Text("全部 (${vm.notifications.size})", fontSize = 12.sp) },
+                )
+                FilterChip(
+                    selected = filter == "unread",
+                    onClick = { filter = "unread" },
+                    label = { Text("未读 (${vm.unreadNotificationCount})", fontSize = 12.sp) },
+                )
+                FilterChip(
+                    selected = filter == "error",
+                    onClick = { filter = "error" },
+                    label = {
+                        val errCount = vm.notifications.count { it.status == "error" }
+                        Text("失败 ($errCount)", fontSize = 12.sp)
+                    },
+                )
+            }
+        }
+
+        if (vm.notifications.isNotEmpty()) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 8.dp),
+                horizontalArrangement = Arrangement.End,
+            ) {
+                if (vm.unreadNotificationCount > 0) {
+                    TextButton(onClick = { vm.markAllNotificationsRead() }) {
+                        Text("全部已读", fontSize = 12.sp)
+                    }
+                }
+                TextButton(onClick = { vm.clearNotifications(onlyAcked = false) }) {
+                    Text("清空全部", fontSize = 12.sp, color = Color(0xFFDC2626))
+                }
+            }
+        } else {
+            Spacer(Modifier.height(8.dp))
+        }
+
+        if (filtered.isEmpty()) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = Color.White),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(28.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Icon(
+                        Icons.Default.NotificationsNone,
+                        contentDescription = null,
+                        tint = Color(0xFFD98A2B),
+                        modifier = Modifier.size(40.dp),
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        if (filter == "all") "暂无通知" else "当前筛选下暂无通知",
+                        fontWeight = FontWeight.Medium,
+                        color = Color(0xFF6B5A48),
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "电脑端工具箱（如 FTP 静态页发布台）的执行结果会实时汇总到这里，并在手机通知栏提醒。",
+                        fontSize = 12.sp,
+                        color = Color(0xFF8D7B68),
+                    )
+                }
+            }
+        } else {
+            LazyColumn(
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.fillMaxSize(),
+            ) {
+                items(filtered, key = { it.id }) { notif ->
+                    NotificationItemCard(
+                        notification = notif,
+                        onMarkRead = {
+                            if (!notif.acked) vm.markNotificationRead(notif.id)
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun NotificationItemCard(
+    notification: ToolNotification,
+    onMarkRead: () -> Unit,
+) {
+    val (icon, tint, statusLabel, badgeBg) = when (notification.status) {
+        "success" -> listOf(Icons.Default.CheckCircle, Color(0xFF10B981), "成功", Color(0xFFDCFCE7))
+        "error" -> listOf(Icons.Default.ErrorOutline, Color(0xFFDC2626), "失败", Color(0xFFFEE2E2))
+        "warning" -> listOf(Icons.Default.WarningAmber, Color(0xFFD97706), "警告", Color(0xFFFEF3C7))
+        else -> listOf(Icons.Default.NotificationsActive, Color(0xFFD98A2B), "通知", Color(0xFFFCE7C3))
+    }
+    val timeText = remember(notification.timestampMs) {
+        if (notification.timestampMs > 0L) {
+            SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault()).format(Date(notification.timestampMs))
+        } else ""
+    }
+
+    Card(
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(
+            1.dp,
+            if (notification.acked) Color(0xFFEDE4D7) else Color(0xFFF3CFA0),
+        ),
+        colors = CardDefaults.cardColors(
+            containerColor = if (notification.acked) Color(0xFFFAF6F0) else Color.White,
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(enabled = !notification.acked, onClick = onMarkRead),
+    ) {
+        Row(
+            modifier = Modifier.padding(14.dp),
+            verticalAlignment = Alignment.Top,
+        ) {
+            Icon(
+                icon as androidx.compose.ui.graphics.vector.ImageVector,
+                contentDescription = null,
+                tint = tint as Color,
+                modifier = Modifier.size(24.dp).padding(top = 2.dp),
+            )
+            Spacer(Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        if (!notification.acked) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0xFFEF4444))
+                            )
+                            Spacer(Modifier.width(6.dp))
+                        }
+                        Text(
+                            notification.title,
+                            fontWeight = if (notification.acked) FontWeight.Medium else FontWeight.Bold,
+                            fontSize = 15.sp,
+                            color = Color(0xFF3A2816),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (notification.acked) Color(0xFFEDE6DC) else Color(0xFFFFEDD5))
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                if (notification.acked) "已读" else "未读",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = if (notification.acked) Color(0xFF786858) else Color(0xFFC2410C),
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(badgeBg as Color)
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                statusLabel as String,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = tint,
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "${notification.tool}" + if (timeText.isNotEmpty()) " · $timeText" else "",
+                    fontSize = 12.sp,
+                    color = Color(0xFF8D7B68),
+                )
+
+                val detail = notification.detail
+                val tags = remember(detail) {
+                    buildList {
+                        if (detail != null) {
+                            if (detail.action.isNotBlank()) add(detail.action)
+                            if (detail.mode.isNotBlank()) add(detail.mode)
+                        }
+                    }
+                }
+                if (tags.isNotEmpty()) {
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        tags.forEach { tag ->
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(Color(0xFFF5EFE6))
+                                    .padding(horizontal = 8.dp, vertical = 3.dp)
+                            ) {
+                                Text(tag, fontSize = 11.sp, color = Color(0xFF604020), fontWeight = FontWeight.Medium)
+                            }
+                        }
+                    }
+                }
+
+                val metrics = remember(detail) {
+                    buildList {
+                        if (detail != null) {
+                            detail.okCount?.let { if (it > 0 || (detail.errCount ?: 0) > 0) add("成功 $it 项") }
+                            detail.errCount?.let { if (it > 0) add("失败 $it 项") }
+                            detail.fileCount?.let { add("文件 $it 个") }
+                            detail.localSize?.let { add("体积 ${NotificationHelper.formatBytes(it)}") }
+                        }
+                    }
+                }
+                if (metrics.isNotEmpty()) {
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color(0xFFF9F5EE))
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        metrics.forEach { m ->
+                            Text(m, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = Color(0xFF4A3018))
+                        }
+                    }
+                }
+
+                val formatted = remember(notification) { NotificationHelper.formatNotificationContent(notification) }
+                if (formatted.summaryLine.isNotBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        formatted.summaryLine,
+                        fontSize = 13.sp,
+                        lineHeight = 19.sp,
+                        color = Color(0xFF4A3018),
+                    )
+                }
+
+                if (formatted.detailItems.isNotEmpty()) {
+                    Spacer(Modifier.height(6.dp))
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        formatted.detailItems.forEach { itemName ->
+                            Text(
+                                "• $itemName",
+                                fontSize = 12.sp,
+                                color = Color(0xFF5C4328),
+                            )
+                        }
+                    }
+                }
+
+                if (formatted.remotePath.isNotBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color(0xFFF3F4F6))
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            "目标路径：${formatted.remotePath}",
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = Color(0xFF374151),
+                        )
+                    }
+                }
+
+                if (formatted.errorReason.isNotBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color(0xFFFEF2F2))
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            "失败原因：${formatted.errorReason}",
+                            fontSize = 12.sp,
+                            color = Color(0xFFB91C1C),
+                            lineHeight = 17.sp,
+                        )
+                    }
+                }
             }
         }
     }
