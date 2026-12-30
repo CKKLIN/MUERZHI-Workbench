@@ -2,6 +2,8 @@ package com.muerzhi.workbench
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -18,6 +20,7 @@ import java.io.FileOutputStream
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
 
 data class ReleaseInfo(
     val versionName: String,
@@ -170,7 +173,7 @@ object AppUpdater {
                     if (location.isNullOrBlank()) {
                         return@withContext ApiResult.Error("下载重定向地址无效 ($code)")
                     }
-                    currentUrl = location
+                    currentUrl = URL(URL(currentUrl), location).toString()
                     redirects++
                     continue
                 }
@@ -180,6 +183,9 @@ object AppUpdater {
                 break
             }
 
+            if (redirects >= 5) {
+                return@withContext ApiResult.Error("下载重定向次数过多")
+            }
             val activeConn = conn ?: return@withContext ApiResult.Error("无法建立下载连接")
             val totalBytes = activeConn.contentLengthLong.coerceAtLeast(-1L)
             var downloaded = 0L
@@ -235,6 +241,88 @@ object AppUpdater {
             }
             context.startActivity(intent)
         }
+    }
+
+    fun isApkSignatureCompatible(context: Context, apkFile: File): Boolean? {
+        return runCatching {
+            val pm = context.packageManager
+            val installedDigests = getInstalledCertDigests(pm, context.packageName)
+            val archiveInfo = getArchiveCertInfo(pm, apkFile.absolutePath) ?: return null
+            if (archiveInfo.first != null && archiveInfo.first != context.packageName) {
+                return false
+            }
+            val archiveDigests = archiveInfo.second
+            if (installedDigests.isEmpty() || archiveDigests.isEmpty()) return null
+            installedDigests.any { it in archiveDigests }
+        }.getOrNull()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun getInstalledCertDigests(pm: PackageManager, pkgName: String): Set<String> {
+        val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageInfo(
+                    pkgName,
+                    PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong()),
+                )
+            } else {
+                pm.getPackageInfo(pkgName, PackageManager.GET_SIGNING_CERTIFICATES)
+            }
+        } else {
+            pm.getPackageInfo(pkgName, PackageManager.GET_SIGNATURES)
+        }
+        return extractCertDigests(info)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun getArchiveCertInfo(pm: PackageManager, apkPath: String): Pair<String?, Set<String>>? {
+        var info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageArchiveInfo(
+                    apkPath,
+                    PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong()),
+                )
+            } else {
+                pm.getPackageArchiveInfo(apkPath, PackageManager.GET_SIGNING_CERTIFICATES)
+            }
+        } else {
+            pm.getPackageArchiveInfo(apkPath, PackageManager.GET_SIGNATURES)
+        }
+        var digests = extractCertDigests(info)
+        if (digests.isEmpty() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val legacyInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageArchiveInfo(
+                    apkPath,
+                    PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNATURES.toLong()),
+                )
+            } else {
+                pm.getPackageArchiveInfo(apkPath, PackageManager.GET_SIGNATURES)
+            }
+            if (info == null) info = legacyInfo
+            digests = extractCertDigests(legacyInfo)
+        }
+        if (info == null) return null
+        return info.packageName to digests
+    }
+
+    @Suppress("DEPRECATION")
+    private fun extractCertDigests(info: PackageInfo?): Set<String> {
+        if (info == null) return emptySet()
+        val signers = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val si = info.signingInfo
+            when {
+                si == null -> info.signatures
+                si.hasMultipleSigners() -> si.apkContentsSigners
+                else -> si.signingCertificateHistory ?: si.apkContentsSigners
+            }
+        } else {
+            info.signatures
+        } ?: return emptySet()
+
+        val md = MessageDigest.getInstance("SHA-256")
+        return signers.map { sig ->
+            md.digest(sig.toByteArray()).joinToString("") { "%02x".format(it) }
+        }.toSet()
     }
 
     fun installApk(context: Context, apkFile: File) {

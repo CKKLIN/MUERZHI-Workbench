@@ -317,8 +317,10 @@ fun MuerzhiWorkbenchApp(
             isDownloading = vm.isDownloadingUpdate,
             progress = vm.downloadProgress,
             statusText = vm.downloadStatusText,
-            isDownloaded = vm.downloadedApkFile?.exists() == true,
+            isDownloaded = vm.downloadedApkFile?.exists() == true && vm.downloadedVersionName == pendingUpdate.versionName,
+            signatureMismatchWarning = vm.signatureMismatchWarning,
             onUpdate = { vm.startUpdateDownload() },
+            onForceInstall = { vm.installDownloadedApk(force = true) },
             onCancelDownload = { vm.cancelUpdateDownload() },
             onOpenBrowser = {
                 val url = pendingUpdate.apkUrl ?: pendingUpdate.htmlUrl
@@ -1444,6 +1446,47 @@ fun SettingsScreen(vm: WorkbenchViewModel) {
     }
 }
 
+private data class FormattedReleaseLine(
+    val text: String,
+    val isHeading: Boolean = false,
+)
+
+private fun formatReleaseNotes(raw: String): List<FormattedReleaseLine> {
+    if (raw.isBlank()) return emptyList()
+    val result = mutableListOf<FormattedReleaseLine>()
+    for (rawLine in raw.lines()) {
+        var line = rawLine.trim()
+        if (line.isEmpty()) continue
+        if (line.startsWith("**Full Changelog**", ignoreCase = true) ||
+            line.startsWith("Full Changelog:", ignoreCase = true) ||
+            line == "---"
+        ) {
+            continue
+        }
+        if (line.startsWith("#")) {
+            val heading = line.trimStart('#').trim()
+                .replace("**", "")
+                .let { if (it.equals("What's Changed", ignoreCase = true)) "更新内容" else it }
+            if (heading.isNotBlank()) {
+                result.add(FormattedReleaseLine(heading, isHeading = true))
+            }
+            continue
+        }
+        line = line.removePrefix("- ").removePrefix("* ").removePrefix("• ").trim()
+        line = line
+            .replace(Regex("\\s+by\\s+@\\S+\\s+in\\s+https?://\\S+"), "")
+            .replace(Regex("\\s+in\\s+https?://\\S+"), "")
+            .replace(Regex("\\s*\\(@[^)]+\\)$"), "")
+            .replace("**", "")
+            .replace("`", "")
+            .trim()
+        if (line.isNotBlank()) {
+            result.add(FormattedReleaseLine(line, isHeading = false))
+        }
+    }
+    return result
+}
+
 @Composable
 fun AppUpdateDialog(
     release: ReleaseInfo,
@@ -1451,53 +1494,139 @@ fun AppUpdateDialog(
     progress: Float,
     statusText: String?,
     isDownloaded: Boolean,
+    signatureMismatchWarning: String?,
     onUpdate: () -> Unit,
+    onForceInstall: () -> Unit,
     onCancelDownload: () -> Unit,
     onOpenBrowser: () -> Unit,
     onDismiss: (ignoreVersion: Boolean) -> Unit,
 ) {
+    val context = LocalContext.current
+    val formattedNotes = remember(release.releaseNotes) { formatReleaseNotes(release.releaseNotes) }
+    val sizeLabel = remember(release.apkSizeBytes) {
+        if (release.apkSizeBytes > 0L) {
+            android.text.format.Formatter.formatShortFileSize(context, release.apkSizeBytes)
+        } else {
+            null
+        }
+    }
+
     AlertDialog(
         onDismissRequest = { if (!isDownloading) onDismiss(false) },
         containerColor = Color.White,
         title = {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                    Icons.Default.SystemUpdate,
-                    contentDescription = null,
-                    tint = Color(0xFFD48222),
-                )
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    "发现新版本 v${release.versionName}",
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 18.sp,
-                    color = Color(0xFF2E1E0F),
-                )
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color(0xFFFCE8C8)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        Icons.Default.SystemUpdate,
+                        contentDescription = null,
+                        tint = Color(0xFFD48222),
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+                Spacer(Modifier.width(10.dp))
+                Column {
+                    Text(
+                        "发现新版本",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 17.sp,
+                        color = Color(0xFF2E1E0F),
+                    )
+                    Text(
+                        buildString {
+                            append("v${BuildConfig.VERSION_NAME} → v${release.versionName}")
+                            if (sizeLabel != null) append(" · $sizeLabel")
+                            append(" · ${release.source}")
+                        },
+                        fontSize = 12.sp,
+                        color = Color(0xFF9A5510),
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
             }
         },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    "当前版本 v${BuildConfig.VERSION_NAME} → 最新版本 v${release.versionName}（${release.source}）",
-                    fontSize = 12.sp,
-                    color = Color(0xFF7A6754),
-                )
-                if (release.releaseNotes.isNotBlank()) {
-                    Box(
+                if (!signatureMismatchWarning.isNullOrBlank()) {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = Color(0xFFFEF2F2)),
+                        border = BorderStroke(1.dp, Color(0xFFFECACA)),
+                        shape = RoundedCornerShape(10.dp),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                "签名不一致，无法覆盖安装",
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color(0xFFB91C1C),
+                            )
+                            Text(
+                                signatureMismatchWarning,
+                                fontSize = 12.sp,
+                                lineHeight = 17.sp,
+                                color = Color(0xFF991B1B),
+                            )
+                        }
+                    }
+                }
+                if (formattedNotes.isNotEmpty()) {
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = 200.dp)
-                            .clip(RoundedCornerShape(10.dp))
+                            .heightIn(max = 190.dp)
+                            .clip(RoundedCornerShape(12.dp))
                             .background(Color(0xFFFBF7F1))
-                            .padding(10.dp)
+                            .padding(12.dp)
                             .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
-                        Text(
-                            release.releaseNotes,
-                            fontSize = 13.sp,
-                            lineHeight = 19.sp,
-                            color = Color(0xFF3E2610),
-                        )
+                        if (!formattedNotes.first().isHeading) {
+                            Text(
+                                "更新内容",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color(0xFF7A6754),
+                            )
+                        }
+                        formattedNotes.forEach { item ->
+                            if (item.isHeading) {
+                                Text(
+                                    item.text,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color(0xFF7A6754),
+                                    modifier = Modifier.padding(top = 2.dp),
+                                )
+                            } else {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text(
+                                        "•",
+                                        fontSize = 13.sp,
+                                        color = Color(0xFFD48222),
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                    Text(
+                                        item.text,
+                                        fontSize = 12.5.sp,
+                                        lineHeight = 18.sp,
+                                        color = Color(0xFF3E2610),
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
                 if (isDownloading) {
@@ -1524,6 +1653,10 @@ fun AppUpdateDialog(
                 TextButton(onClick = onCancelDownload) {
                     Text("取消下载", color = Color(0xFFB91C1C))
                 }
+            } else if (!signatureMismatchWarning.isNullOrBlank()) {
+                Button(onClick = onOpenBrowser) {
+                    Text("浏览器下载", fontWeight = FontWeight.SemiBold)
+                }
             } else if (isDownloaded) {
                 Button(onClick = onUpdate) {
                     Text("立即安装", fontWeight = FontWeight.SemiBold)
@@ -1541,8 +1674,14 @@ fun AppUpdateDialog(
         dismissButton = {
             if (!isDownloading) {
                 Row {
-                    TextButton(onClick = onOpenBrowser) {
-                        Text("浏览器打开", color = Color(0xFF7A6754))
+                    if (!signatureMismatchWarning.isNullOrBlank()) {
+                        TextButton(onClick = onForceInstall) {
+                            Text("仍尝试安装", color = Color(0xFF7A6754))
+                        }
+                    } else {
+                        TextButton(onClick = onOpenBrowser) {
+                            Text("浏览器打开", color = Color(0xFF7A6754))
+                        }
                     }
                     TextButton(onClick = { onDismiss(true) }) {
                         Text("暂不更新", color = Color(0xFF7A6754))

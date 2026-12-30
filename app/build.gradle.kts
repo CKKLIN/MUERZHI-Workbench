@@ -30,8 +30,8 @@ android {
         applicationId = "com.muerzhi.workbench"
         minSdk = 26
         targetSdk = 35
-        versionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull() ?: 10100
-        versionName = (project.findProperty("versionName") as String?) ?: "1.1.0"
+        versionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull() ?: 10101
+        versionName = (project.findProperty("versionName") as String?) ?: "1.1.1"
 
         buildConfigField("String", "USAGE_STATS_APP_ID", "\"muerzhi-workbench\"")
         buildConfigField("String", "USAGE_STATS_BRANCH", "\"${resolveConfig("USAGE_STATS_BRANCH", "main")}\"")
@@ -51,6 +51,11 @@ android {
     }
 
     buildTypes {
+        debug {
+            if (file("release.keystore").exists()) {
+                signingConfig = signingConfigs.getByName("release")
+            }
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true

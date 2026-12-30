@@ -77,6 +77,12 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
     var downloadedApkFile by mutableStateOf<File?>(null)
         private set
 
+    var downloadedVersionName by mutableStateOf<String?>(null)
+        private set
+
+    var signatureMismatchWarning by mutableStateOf<String?>(null)
+        private set
+
     private var downloadJob: Job? = null
     private var lastShownNotificationId = 0L
 
@@ -393,6 +399,11 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
                 is ApiResult.Success -> {
                     val release = res.data
                     if (AppUpdater.isNewerVersion(release.versionName, BuildConfig.VERSION_NAME)) {
+                        if (downloadedVersionName != release.versionName) {
+                            downloadedApkFile = null
+                            downloadedVersionName = null
+                            signatureMismatchWarning = null
+                        }
                         availableUpdate = release
                         val ignored = prefs.getString("ignored_update_version", "") ?: ""
                         if (manual || ignored != release.versionName) {
@@ -400,6 +411,7 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
                         }
                     } else {
                         availableUpdate = null
+                        signatureMismatchWarning = null
                         if (manual) {
                             statusMessage = "当前已是最新版本 (v${BuildConfig.VERSION_NAME})"
                         }
@@ -432,27 +444,32 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun startUpdateDownload() {
         if (isDownloadingUpdate) return
+        val release = availableUpdate ?: return
         val existing = downloadedApkFile
-        if (existing != null && existing.exists()) {
+        if (existing != null && existing.exists() && downloadedVersionName == release.versionName) {
             installDownloadedApk()
             return
         }
-        val release = availableUpdate ?: return
         val apkUrl = release.apkUrl
         if (apkUrl.isNullOrBlank()) {
             errorMessage = "该版本未附带 APK 安装包，请前往浏览器下载"
             return
         }
+        signatureMismatchWarning = null
         downloadJob = viewModelScope.launch {
             isDownloadingUpdate = true
             downloadProgress = 0f
             downloadStatusText = "正在准备下载..."
+            var lastUiUpdateAt = 0L
             when (
                 val res = AppUpdater.downloadApk(
                     context = getApplication(),
                     downloadUrl = apkUrl,
                     versionName = release.versionName,
                 ) { progress, downloaded, total ->
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    if (now - lastUiUpdateAt < 80L && progress < 1f) return@downloadApk
+                    lastUiUpdateAt = now
                     val dlMb = downloaded / (1024f * 1024f)
                     val text = if (total > 0L) {
                         val totalMb = total / (1024f * 1024f)
@@ -468,6 +485,7 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
             ) {
                 is ApiResult.Success -> {
                     downloadedApkFile = res.data
+                    downloadedVersionName = release.versionName
                     isDownloadingUpdate = false
                     downloadProgress = 1f
                     downloadStatusText = "下载完成，准备安装"
@@ -490,14 +508,21 @@ class WorkbenchViewModel(application: Application) : AndroidViewModel(applicatio
         downloadStatusText = null
     }
 
-    fun installDownloadedApk() {
+    fun installDownloadedApk(force: Boolean = false) {
         val file = downloadedApkFile ?: return
         if (!file.exists()) {
             downloadedApkFile = null
+            downloadedVersionName = null
+            signatureMismatchWarning = null
             errorMessage = "安装包文件不存在，请重新下载"
             return
         }
         val ctx = getApplication<Application>()
+        if (!force && AppUpdater.isApkSignatureCompatible(ctx, file) == false) {
+            signatureMismatchWarning = "当前版本与新版本签名不同（如调试版升级正式版），无法直接覆盖。请先卸载旧版后再安装。"
+            errorMessage = "安装包签名冲突，请先卸载旧版"
+            return
+        }
         if (!AppUpdater.canInstallPackages(ctx)) {
             statusMessage = "请先授予「安装未知应用」权限，授权后再次点击安装"
             AppUpdater.openInstallPermissionSettings(ctx)
